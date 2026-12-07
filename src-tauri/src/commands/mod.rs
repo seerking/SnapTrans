@@ -226,6 +226,16 @@ pub fn hide_trigger_badge(app: &AppHandle) {
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_clone.get_webview_window("trigger") {
+            #[cfg(target_os = "windows")]
+            {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                if let Ok(raw_hwnd) = win.hwnd() {
+                    unsafe {
+                        let _ = ShowWindow(HWND(raw_hwnd.0), SW_HIDE);
+                    }
+                }
+            }
             let _ = win.hide();
         }
     });
@@ -257,6 +267,15 @@ pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
 
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
+        // Abort show if a hide or newer show already superseded this request before main-thread ran
+        if let Some(st) = app_ui.try_state::<AppState>() {
+            if !st.trigger_visible.load(Ordering::SeqCst)
+                || st.badge_generation.load(Ordering::SeqCst) != gen
+            {
+                return;
+            }
+        }
+
         let Ok(win) = ensure_trigger_window(&app_ui) else {
             return;
         };
