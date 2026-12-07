@@ -197,9 +197,34 @@ fn emit_progress(app: &AppHandle, stage: &str, downloaded: u64, total: u64, mess
     );
 }
 
-fn write_bgra8_as_bmp(path: &Path, bgra: &[u8], w: u32, h: u32) -> Result<(), String> {
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_bgra8_as_bmp_base64(bgra: &[u8], w: u32, h: u32) -> String {
     let pixel_bytes = bgra.len() as u32;
     let file_size = 54u32.saturating_add(pixel_bytes);
+    let mut buf = Vec::with_capacity(54 + bgra.len());
     let mut header = [0u8; 54];
     header[0..2].copy_from_slice(b"BM");
     header[2..6].copy_from_slice(&file_size.to_le_bytes());
@@ -210,11 +235,9 @@ fn write_bgra8_as_bmp(path: &Path, bgra: &[u8], w: u32, h: u32) -> Result<(), St
     header[26..28].copy_from_slice(&1u16.to_le_bytes());
     header[28..30].copy_from_slice(&32u16.to_le_bytes());
     header[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
-
-    let mut f = fs::File::create(path).map_err(|e| format!("创建 OCR 临时图片失败: {e}"))?;
-    f.write_all(&header)
-        .and_then(|_| f.write_all(bgra))
-        .map_err(|e| format!("写入 OCR 临时图片失败: {e}"))
+    buf.extend_from_slice(&header);
+    buf.extend_from_slice(bgra);
+    encode_base64(&buf)
 }
 
 fn spawn_rapid_process(exe_path: &Path) -> Result<RapidOcrProcess, String> {
@@ -222,9 +245,15 @@ fn spawn_rapid_process(exe_path: &Path) -> Result<RapidOcrProcess, String> {
         .parent()
         .ok_or_else(|| "无法定位 RapidOCR 工作目录".to_string())?;
 
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let num_thread = format!("--numThread={}", (cores / 2).clamp(2, 4));
+
     let mut cmd = Command::new(exe_path);
     cmd.current_dir(work_dir)
-        .args(["--ensureAscii=0"])
+        // Use ASCII-escaped JSON (`--ensureAscii=1`) so GBK/CP936 Windows locales never corrupt UTF-8
+        .args(["--ensureAscii=1", &num_thread])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -233,7 +262,8 @@ fn spawn_rapid_process(exe_path: &Path) -> Result<RapidOcrProcess, String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
 
     let mut child = cmd
@@ -253,15 +283,16 @@ fn spawn_rapid_process(exe_path: &Path) -> Result<RapidOcrProcess, String> {
         .ok_or_else(|| "无法获取 RapidOCR stdout".to_string())?;
     let mut stdout = BufReader::new(raw_stdout);
 
-    // Wait for "OCR init completed." banner line
-    let mut line = String::new();
+    // Wait for "OCR init completed" banner using raw byte reads (immune to GBK/non-UTF-8 bytes)
+    let mut raw_line = Vec::with_capacity(256);
     let mut ready = false;
     for _ in 0..40 {
-        line.clear();
-        match stdout.read_line(&mut line) {
+        raw_line.clear();
+        match stdout.read_until(b'\n', &mut raw_line) {
             Ok(0) => break,
             Ok(_) => {
-                if line.contains("OCR init completed") {
+                let text = String::from_utf8_lossy(&raw_line);
+                if text.contains("OCR init completed") {
                     ready = true;
                     break;
                 }
@@ -363,16 +394,26 @@ impl RapidOcrManager {
             _ => RAPID_OCR_GITHUB_URL,
         };
 
-        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let mut req = shared_http_client().get(url);
         if existing_len > 0 {
             req = req.header("Range", format!("bytes={existing_len}-"));
         }
 
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .map_err(|e| format!("下载 RapidOCR 失败: {e}"))?;
+
+        if resp.status().as_u16() == 416 && existing_len > 0 {
+            let _ = fs::remove_file(&part_path);
+            existing_len = 0;
+            resp = shared_http_client()
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| format!("重下 RapidOCR 失败: {e}"))?;
+        }
 
         let status = resp.status();
         if !status.is_success() && status.as_u16() != 206 {
@@ -494,13 +535,13 @@ impl RapidOcrManager {
         height: u32,
     ) -> Result<String, String> {
         let root = rapid_root_dir(app)?;
-        let exe = find_rapid_exe(&root)
-            .ok_or_else(|| "RapidOCR 尚未安装".to_string())?;
+        let exe = find_rapid_exe(&root).ok_or_else(|| "RapidOCR 尚未安装".to_string())?;
 
-        let tmp_bmp = std::env::temp_dir().join(format!("snaptrans_ocr_{}.bmp", std::process::id()));
-        write_bgra8_as_bmp(&tmp_bmp, bgra, width, height)?;
+        let b64 = encode_bgra8_as_bmp_base64(bgra, width, height);
+        let payload = json!({ "image_base64": b64 }).to_string();
 
-        let res = (|| -> Result<String, String> {
+        let mut spawned_now = false;
+        let res = {
             let mut guard = self
                 .process
                 .lock()
@@ -512,68 +553,97 @@ impl RapidOcrManager {
             };
             if need_spawn {
                 *guard = Some(spawn_rapid_process(&exe)?);
+                spawned_now = true;
             }
 
-            let proc = guard.as_mut().ok_or_else(|| "RapidOCR 进程不可用".to_string())?;
-            let payload = json!({ "image_path": tmp_bmp.to_string_lossy() }).to_string();
-            writeln!(proc.stdin, "{payload}")
-                .and_then(|_| proc.stdin.flush())
-                .map_err(|e| format!("发送 OCR 请求失败: {e}"))?;
+            let proc = guard
+                .as_mut()
+                .ok_or_else(|| "RapidOCR 进程不可用".to_string())?;
 
-            let mut resp_line = String::new();
-            let n = proc
-                .stdout
-                .read_line(&mut resp_line)
-                .map_err(|e| format!("读取 OCR 响应失败: {e}"))?;
-            if n == 0 {
-                *guard = None;
-                return Err("RapidOCR 进程意外关闭".into());
+            if let Err(e) = writeln!(proc.stdin, "{payload}").and_then(|_| proc.stdin.flush()) {
+                if let Some(mut dead) = guard.take() {
+                    let _ = dead.child.kill();
+                    let _ = dead.child.wait();
+                }
+                return Err(format!("发送 OCR 请求失败: {e}"));
+            }
+
+            let mut resp_bytes = Vec::with_capacity(4096);
+            match proc.stdout.read_until(b'\n', &mut resp_bytes) {
+                Ok(0) => {
+                    if let Some(mut dead) = guard.take() {
+                        let _ = dead.child.kill();
+                        let _ = dead.child.wait();
+                    }
+                    return Err("RapidOCR 进程意外关闭".into());
+                }
+                Err(e) => {
+                    if let Some(mut dead) = guard.take() {
+                        let _ = dead.child.kill();
+                        let _ = dead.child.wait();
+                    }
+                    return Err(format!("读取 OCR 响应失败: {e}"));
+                }
+                Ok(_) => {}
             }
 
             self.last_used_ms.store(now_ms(), Ordering::SeqCst);
 
-            let parsed: Value = serde_json::from_str(resp_line.trim())
-                .map_err(|e| format!("解析 RapidOCR 响应失败: {e}"))?;
-            let code = parsed.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+            let resp_text = String::from_utf8_lossy(&resp_bytes);
+            let parsed: Value = match serde_json::from_str(resp_text.trim()) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(mut dead) = guard.take() {
+                        let _ = dead.child.kill();
+                        let _ = dead.child.wait();
+                    }
+                    return Err(format!("解析 RapidOCR 响应失败: {e}"));
+                }
+            };
 
+            let code = parsed.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
             if code == 101 {
-                return Ok(String::new());
-            }
-            if code != 100 {
+                Ok(String::new())
+            } else if code != 100 {
                 let msg = parsed
                     .get("data")
                     .and_then(|d| d.as_str())
                     .unwrap_or("未知错误");
-                return Err(format!("RapidOCR 返回错误 ({code}): {msg}"));
-            }
+                Err(format!("RapidOCR 返回错误 ({code}): {msg}"))
+            } else {
+                let items: Vec<RapidOcrTextItem> = parsed
+                    .get("data")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
 
-            let items: Vec<RapidOcrTextItem> = parsed
-                .get("data")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-
-            let mut merged = String::new();
-            for item in items {
-                let cleaned = item.text.trim();
-                if cleaned.is_empty() {
-                    continue;
-                }
-                if merged.ends_with('-') && !cleaned.starts_with(' ') {
-                    merged.pop();
-                    merged.push_str(cleaned);
-                } else {
-                    if !merged.is_empty() {
-                        merged.push('\n');
+                let mut merged = String::new();
+                for item in items {
+                    let cleaned = item.text.trim();
+                    if cleaned.is_empty() {
+                        continue;
                     }
-                    merged.push_str(cleaned);
+                    if merged.ends_with('-') && !cleaned.starts_with(' ') {
+                        merged.pop();
+                        merged.push_str(cleaned);
+                    } else {
+                        if !merged.is_empty() {
+                            merged.push('\n');
+                        }
+                        merged.push_str(cleaned);
+                    }
                 }
+
+                Ok(merged)
             }
+        };
 
-            Ok(merged)
-        })();
+        if spawned_now {
+            if let Ok(st) = self.status(app) {
+                let _ = app.emit("rapid_ocr:status", st);
+            }
+        }
 
-        let _ = fs::remove_file(&tmp_bmp);
         res
     }
 }

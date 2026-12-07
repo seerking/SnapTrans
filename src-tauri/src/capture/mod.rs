@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 const BMP_HEADER_LEN: usize = 54;
 
@@ -21,11 +22,11 @@ pub struct OcrRegion {
 }
 
 /// Single-allocation captured screen buffer: 54-byte 32-bit top-down BMP header followed
-/// directly by raw BGRA8 pixels, eliminating double-buffer memory spikes.
+/// directly by raw BGRA8 pixels, wrapped in Arc to eliminate lock-held clones.
 #[derive(Debug, Clone)]
 pub struct CapturedScreen {
     pub bounds: VirtualScreenBounds,
-    pub bmp: Vec<u8>,
+    pub bmp: Arc<Vec<u8>>,
 }
 
 impl CapturedScreen {
@@ -204,7 +205,10 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             return Err("截屏读取像素失败".into());
         }
 
-        Ok(CapturedScreen { bounds, bmp })
+        Ok(CapturedScreen {
+            bounds,
+            bmp: Arc::new(bmp),
+        })
     }
 }
 

@@ -93,7 +93,7 @@ interface AppState {
   setSourceLang: (lang: string) => Promise<void>;
   setTargetLang: (lang: string) => Promise<void>;
   swapLanguages: () => Promise<void>;
-  setActiveProvider: (providerId: string) => Promise<void>;
+  setActiveProvider: (providerId: string, autoTranslate?: boolean) => Promise<void>;
   updateConfig: (partial: Partial<AppConfig>) => Promise<void>;
   upsertProvider: (provider: ProviderConfig) => Promise<void>;
   removeProvider: (providerId: string) => Promise<void>;
@@ -165,11 +165,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setActiveView: (view) => {
     set({ activeView: view });
+    const st = get();
     const keepVisible =
       view === "settings" ||
-      get().localLlmBusy ||
-      get().rapidOcrBusy ||
-      Boolean(get().updateProgress);
+      st.localLlmBusy ||
+      st.rapidOcrBusy ||
+      Boolean(st.updateProgress);
     void setAutoHideSuspended(keepVisible);
   },
 
@@ -179,7 +180,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     await setAlwaysOnTop(next);
   },
 
-  setSourceText: (text) => set({ sourceText: text }),
+  setSourceText: (text) => set({ sourceText: text, errorMessage: null }),
 
   setSourceLang: async (lang) => {
     const next = { ...get().config, sourceLang: lang };
@@ -217,11 +218,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  setActiveProvider: async (providerId) => {
+  setActiveProvider: async (providerId, autoTranslate = true) => {
     const next = { ...get().config, activeProviderId: providerId };
     await saveConfig(next);
-    set({ config: next });
-    if (get().sourceText.trim()) {
+    set({ config: next, errorMessage: null });
+    if (autoTranslate && get().sourceText.trim()) {
       void get().translate();
     }
   },
@@ -246,7 +247,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       : [...prev, provider];
     const next = { ...get().config, providers };
     await saveConfig(next);
-    set({ config: next });
+    set({ config: next, errorMessage: null });
   },
 
   removeProvider: async (providerId) => {
@@ -354,12 +355,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  setErrorMessage: (message) =>
+  setErrorMessage: (message) => {
+    if (message === null) {
+      set({ errorMessage: null });
+      return;
+    }
     set({
       errorMessage: message,
       isTranslating: false,
-      activeView: "translator",
-    }),
+    });
+    get().setActiveView("translator");
+  },
 
   clear: () => {
     const reqId = get().activeRequestId;
@@ -375,15 +381,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   navigateHistory: (delta) => {
-    const { history, historyIndex } = get();
+    const { history, historyIndex, activeRequestId } = get();
     if (!history.length) return;
     const nextIdx = Math.max(0, Math.min(history.length - 1, historyIndex + delta));
     const item = history[nextIdx];
     if (!item) return;
+    if (activeRequestId) {
+      void cancelTranslation(activeRequestId);
+    }
     set({
       historyIndex: nextIdx,
       sourceText: item.sourceText,
       translatedText: item.translatedText,
+      autoFlippedLabel: null,
+      activeRequestId: null,
       errorMessage: null,
       isTranslating: false,
     });
@@ -418,9 +429,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         updateProgress: null,
         updateError: err instanceof Error ? err.message : String(err),
       });
-      if (get().activeView !== "settings") {
-        void setAutoHideSuspended(false);
-      }
+      const st = get();
+      void setAutoHideSuspended(
+        st.activeView === "settings" || st.localLlmBusy || st.rapidOcrBusy
+      );
     }
   },
 
@@ -452,7 +464,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const st = await installLocalHunyuan(mirror);
       set({ localLlmStatus: st, localLlmProgress: null, localLlmBusy: false });
-      await get().setActiveProvider("hunyuan-local");
+      await get().setActiveProvider("hunyuan-local", false);
     } catch (err) {
       set({
         localLlmBusy: false,
@@ -460,9 +472,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         localLlmError: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      if (get().activeView !== "settings") {
-        void setAutoHideSuspended(false);
-      }
+      const st = get();
+      void setAutoHideSuspended(
+        st.activeView === "settings" ||
+          st.rapidOcrBusy ||
+          Boolean(st.updateProgress)
+      );
     }
   },
 
@@ -545,9 +560,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         rapidOcrError: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      if (get().activeView !== "settings" && !get().localLlmBusy) {
-        void setAutoHideSuspended(false);
-      }
+      const st = get();
+      void setAutoHideSuspended(
+        st.activeView === "settings" ||
+          st.localLlmBusy ||
+          Boolean(st.updateProgress)
+      );
     }
   },
 

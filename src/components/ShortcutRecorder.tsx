@@ -69,14 +69,25 @@ export function ShortcutRecorder({
   const [preview, setPreview] = useState("");
   const [error, setError] = useState<string | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
+  const recordingRef = useRef(false);
 
   const stopRecording = async (shouldResume: boolean) => {
+    recordingRef.current = false;
     setRecording(false);
     setPreview("");
     if (shouldResume) {
       await resumeShortcuts().catch(() => {});
     }
   };
+
+  useEffect(() => {
+    return () => {
+      if (recordingRef.current) {
+        recordingRef.current = false;
+        void resumeShortcuts().catch(() => {});
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!recording) return;
@@ -93,8 +104,9 @@ export function ShortcutRecorder({
 
       if (e.code === "Backspace" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
         setError(null);
+        const unchanged = value === "";
         await onChange("");
-        await stopRecording(false);
+        await stopRecording(unchanged);
         return;
       }
 
@@ -124,8 +136,9 @@ export function ShortcutRecorder({
       const combo = [...mods, mainKey].join("+");
       setError(null);
       try {
+        const unchanged = combo === value;
         await onChange(combo);
-        await stopRecording(false);
+        await stopRecording(unchanged);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
         await stopRecording(true);
@@ -134,10 +147,11 @@ export function ShortcutRecorder({
 
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [recording, onChange]);
+  }, [recording, onChange, value]);
 
   const startRecording = async () => {
     setError(null);
+    recordingRef.current = true;
     await suspendShortcuts().catch(() => {});
     setRecording(true);
     btnRef.current?.focus();

@@ -91,6 +91,21 @@ export async function closeScreenshotOverlay(): Promise<void> {
   await invoke("close_screenshot_overlay");
 }
 
+export async function getOverlayMeta(): Promise<{
+  physicalWidth: number;
+  physicalHeight: number;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<{ physicalWidth: number; physicalHeight: number } | null>(
+    "get_overlay_meta"
+  );
+}
+
+export async function showScreenshotOverlay(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("show_screenshot_overlay");
+}
+
 export async function fetchScreenshotBmpBlobUrl(): Promise<string> {
   if (!isTauriRuntime()) {
     return "";

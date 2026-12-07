@@ -35,6 +35,7 @@ pub struct LocalLlmManager {
 struct RunningServer {
     child: Child,
     port: u16,
+    ready: bool,
     #[cfg(target_os = "windows")]
     _job: Option<WinJobGuard>,
 }
@@ -229,17 +230,27 @@ async fn download_file_with_resume(
     label: &str,
 ) -> Result<(), String> {
     let part_path = dest_path.with_extension("part");
-    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
 
     let mut req = client.get(url);
     if existing_len > 0 {
         req = req.header("Range", format!("bytes={existing_len}-"));
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| format!("下载 {label} 失败: {e}"))?;
+
+    if resp.status().as_u16() == 416 && existing_len > 0 {
+        let _ = fs::remove_file(&part_path);
+        existing_len = 0;
+        resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("重下 {label} 失败: {e}"))?;
+    }
 
     let status = resp.status();
     if !status.is_success() && status.as_u16() != 206 {
@@ -364,13 +375,22 @@ fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> Result<(), String>
 }
 
 async fn find_llama_windows_cpu_zip(client: &Client) -> Result<String, String> {
-    let releases: Vec<GitHubReleaseItem> = client
+    let resp = client
         .get(LLAMA_CPP_RELEASES_API)
         .timeout(Duration::from_secs(20))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| format!("查询 llama.cpp 发布列表失败: {e}"))?
+        .map_err(|e| format!("查询 llama.cpp 发布列表失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "查询 llama.cpp 发布列表失败 (HTTP {})，请稍后重试或检查网络",
+            resp.status()
+        ));
+    }
+
+    let releases: Vec<GitHubReleaseItem> = resp
         .json()
         .await
         .map_err(|e| format!("解析 llama.cpp 发布列表失败: {e}"))?;
@@ -489,15 +509,35 @@ impl LocalLlmManager {
             emit_progress(app, "runtime", 0, 0, "正在获取 llama.cpp 推理引擎地址...");
             let zip_url = find_llama_windows_cpu_zip(client).await?;
             let zip_path = runtime_dir(app)?.join("llama-win-cpu-x64.zip");
-            download_file_with_resume(
-                app,
-                client,
-                &zip_url,
-                &zip_path,
-                "runtime",
-                "llama.cpp 推理引擎",
-            )
-            .await?;
+
+            let mut downloaded_ok = false;
+            if mirror != "huggingface" {
+                let proxied = format!("https://gh-proxy.com/{zip_url}");
+                if download_file_with_resume(
+                    app,
+                    client,
+                    &proxied,
+                    &zip_path,
+                    "runtime",
+                    "llama.cpp 推理引擎 (国内加速)",
+                )
+                .await
+                .is_ok()
+                {
+                    downloaded_ok = true;
+                }
+            }
+            if !downloaded_ok {
+                download_file_with_resume(
+                    app,
+                    client,
+                    &zip_url,
+                    &zip_path,
+                    "runtime",
+                    "llama.cpp 推理引擎",
+                )
+                .await?;
+            }
 
             emit_progress(app, "extracting", 100, 100, "正在解压推理引擎...");
             let rdir = runtime_dir(app)?;
@@ -551,21 +591,23 @@ impl LocalLlmManager {
         Ok(st)
     }
 
-    /// Single-flight startup: serializes cold starts, attaches Windows Job Object,
-    /// and only publishes the server handle once `/health` returns 200 OK.
+    /// Single-flight startup: serializes cold starts, caps CPU threads + BELOW_NORMAL priority,
+    /// attaches Windows Job Object, and registers the child immediately so `stop()` / exit can cancel cold starts.
     pub async fn ensure_running(&self, app: &AppHandle) -> Result<u16, String> {
-        // Fast path if already running
+        // Fast path if already running and ready
         {
             let mut guard = self
                 .process
                 .lock()
                 .map_err(|e| format!("读取本地推理进程锁失败: {e}"))?;
             if let Some(srv) = guard.as_mut() {
-                if matches!(srv.child.try_wait(), Ok(None)) {
+                if srv.ready && matches!(srv.child.try_wait(), Ok(None)) {
                     self.touch_used();
                     return Ok(srv.port);
                 }
-                *guard = None;
+                if !matches!(srv.child.try_wait(), Ok(None)) {
+                    *guard = None;
+                }
             }
         }
 
@@ -579,11 +621,13 @@ impl LocalLlmManager {
                 .lock()
                 .map_err(|e| format!("读取本地推理进程锁失败: {e}"))?;
             if let Some(srv) = guard.as_mut() {
-                if matches!(srv.child.try_wait(), Ok(None)) {
+                if srv.ready && matches!(srv.child.try_wait(), Ok(None)) {
                     self.touch_used();
                     return Ok(srv.port);
                 }
-                *guard = None;
+                if !matches!(srv.child.try_wait(), Ok(None)) {
+                    *guard = None;
+                }
             }
         }
 
@@ -598,6 +642,12 @@ impl LocalLlmManager {
             .map(|a| a.port())
             .map_err(|e| format!("分配本地空闲端口失败: {e}"))?;
 
+        // Reserve half of logical cores for OS/DWM/WebView2 so desktop stays responsive
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = (cores / 2).clamp(2, 6).to_string();
+
         let mut cmd = Command::new(&exe);
         cmd.args([
             "-m",
@@ -606,8 +656,12 @@ impl LocalLlmManager {
             "127.0.0.1",
             "--port",
             &port.to_string(),
+            "-t",
+            &threads,
+            "-tb",
+            &threads,
             "-c",
-            "4096",
+            "2048",
             "-np",
             "1",
             "--no-webui",
@@ -620,25 +674,52 @@ impl LocalLlmManager {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| format!("启动本地 llama-server 失败: {e}"))?;
 
         #[cfg(target_os = "windows")]
         let job = attach_kill_on_close_job(&child);
 
-        // Poll /health with no_proxy client and fail-fast if child exits early
+        // Register immediately so `stop()` or app exit can terminate a cold-starting server
+        {
+            let mut guard = self
+                .process
+                .lock()
+                .map_err(|e| format!("写入本地推理进程锁失败: {e}"))?;
+            *guard = Some(RunningServer {
+                child,
+                port,
+                ready: false,
+                #[cfg(target_os = "windows")]
+                _job: job,
+            });
+        }
+
+        // Poll /health with no_proxy client and fail-fast if child exits or stop() was called
         let health_url = format!("http://127.0.0.1:{port}/health");
         let mut ready = false;
         for _ in 0..100 {
-            if let Ok(Some(exit_status)) = child.try_wait() {
-                return Err(format!(
-                    "本地混元推理进程异常退出 ({exit_status})，请检查内存是否充足或模型是否完整"
-                ));
+            {
+                let mut guard = self
+                    .process
+                    .lock()
+                    .map_err(|e| format!("读取本地推理进程锁失败: {e}"))?;
+                let Some(srv) = guard.as_mut() else {
+                    return Err("本地混元推理服务已取消启动".into());
+                };
+                if let Ok(Some(exit_status)) = srv.child.try_wait() {
+                    *guard = None;
+                    return Err(format!(
+                        "本地混元推理进程异常退出 ({exit_status})，请检查内存是否充足或模型是否完整"
+                    ));
+                }
             }
+
             tokio::time::sleep(Duration::from_millis(250)).await;
             if let Ok(resp) = shared_local_client()
                 .get(&health_url)
@@ -654,8 +735,7 @@ impl LocalLlmManager {
         }
 
         if !ready {
-            let _ = child.kill();
-            let _ = child.wait();
+            self.stop();
             return Err("本地混元推理服务启动超时，请检查内存是否充足".into());
         }
 
@@ -663,13 +743,12 @@ impl LocalLlmManager {
             let mut guard = self
                 .process
                 .lock()
-                .map_err(|e| format!("写入本地推理进程锁失败: {e}"))?;
-            *guard = Some(RunningServer {
-                child,
-                port,
-                #[cfg(target_os = "windows")]
-                _job: job,
-            });
+                .map_err(|e| format!("更新本地推理进程状态失败: {e}"))?;
+            if let Some(srv) = guard.as_mut() {
+                srv.ready = true;
+            } else {
+                return Err("本地混元推理服务已停止".into());
+            }
         }
 
         self.touch_used();

@@ -11,27 +11,47 @@ mod tray;
 mod updater;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tokio::sync::Notify;
 
 use commands::AppState;
+use config::SelectionMode;
 use local_llm::LocalLlmManager;
 use ocr::rapid::RapidOcrManager;
 
 fn spawn_clipboard_watcher(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut last_text = String::new();
-        {
+        let notify = {
             let state = app.state::<AppState>();
             state
                 .last_clipboard_seq
                 .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
-        }
+            Arc::clone(&state.clipboard_watch_notify)
+        };
 
         loop {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let watch_enabled = app
+                .state::<AppState>()
+                .config
+                .lock()
+                .map(|c| c.clipboard_watch)
+                .unwrap_or(false);
+
+            if !watch_enabled {
+                // Zero-CPU sleep until user enables clipboard_watch in settings
+                notify.notified().await;
+                let state = app.state::<AppState>();
+                state
+                    .last_clipboard_seq
+                    .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+                continue;
+            }
+
+            tokio::time::sleep(Duration::from_millis(350)).await;
 
             let state = app.state::<AppState>();
             if state.suppress_clipboard_watch.load(Ordering::SeqCst) {
@@ -41,15 +61,6 @@ fn spawn_clipboard_watcher(app: tauri::AppHandle) {
             let seq = capture::get_clipboard_sequence_number();
             let prev = state.last_clipboard_seq.swap(seq, Ordering::SeqCst);
             if seq == prev {
-                continue;
-            }
-
-            let watch_enabled = state
-                .config
-                .lock()
-                .map(|c| c.clipboard_watch)
-                .unwrap_or(false);
-            if !watch_enabled {
                 continue;
             }
 
@@ -93,6 +104,8 @@ pub fn run() {
         .setup(|app| {
             let loaded = config::load_config(app.handle());
             let initial_shortcuts = loaded.shortcuts.clone();
+            let initial_hook_enabled = loaded.mouse_selection_translate
+                && loaded.selection_mode != SelectionMode::ShortcutOnly;
 
             app.manage(AppState {
                 config: Mutex::new(loaded),
@@ -105,6 +118,12 @@ pub fn run() {
                 active_translation: Mutex::new(None),
                 badge_anchor: Mutex::new(None),
                 badge_generation: AtomicU64::new(0),
+                trigger_visible: AtomicBool::new(false),
+                trigger_rect: Mutex::new((0, 0, 0, 0)),
+                overlay_visible: AtomicBool::new(false),
+                overlay_opening: AtomicBool::new(false),
+                shortcuts_suspended: AtomicBool::new(false),
+                clipboard_watch_notify: Arc::new(Notify::new()),
                 local_llm: LocalLlmManager::default(),
                 rapid_ocr: RapidOcrManager::default(),
             });
@@ -114,16 +133,20 @@ pub fn run() {
             let _ = shortcuts::reload_shortcuts(app.handle(), &initial_shortcuts);
             spawn_clipboard_watcher(app.handle().clone());
             spawn_idle_watchdog(app.handle().clone());
-            mouse_hook::start_mouse_selection_hook(app.handle().clone());
+            mouse_hook::start_mouse_selection_hook(app.handle().clone(), initial_hook_enabled);
             commands::prewarm_overlay_window(app.handle().clone());
             commands::prewarm_trigger_window(app.handle().clone());
 
-            // Auto-hide main window on blur when not pinned & not suspended (e.g. inside Settings)
+            // Main window lifecycle: hide to tray on Alt+F4 / close button, and auto-hide on blur
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_handle = main_win.clone();
                 let app_handle = app.handle().clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = win_handle.hide();
+                    }
+                    WindowEvent::Focused(false) => {
                         let state = app_handle.state::<AppState>();
                         if state.auto_hide_suspended.load(Ordering::SeqCst) {
                             return;
@@ -143,6 +166,7 @@ pub fn run() {
                             let _ = win_handle.hide();
                         }
                     }
+                    _ => {}
                 });
             }
 
@@ -159,6 +183,8 @@ pub fn run() {
             commands::write_clipboard_text,
             commands::open_screenshot_overlay,
             commands::close_screenshot_overlay,
+            commands::get_overlay_meta,
+            commands::show_screenshot_overlay,
             commands::get_screenshot_bmp,
             commands::capture_and_ocr,
             commands::capture_selection_text,

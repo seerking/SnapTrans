@@ -14,7 +14,11 @@ function TriggerBadge() {
     <div className="flex h-screen w-screen items-center justify-center bg-transparent select-none">
       <button
         type="button"
-        onMouseDown={handleClick}
+        onMouseDown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onClick={handleClick}
         title="点击秒译选中文本"
         className="group flex h-8 w-8 items-center justify-center rounded-xl border border-white/60 bg-white/95 p-1 shadow-lg ring-1 ring-slate-900/10 transition hover:scale-110 active:scale-95"
       >

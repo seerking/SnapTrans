@@ -55,8 +55,8 @@ pub fn shared_http_client() -> &'static Client {
     })
 }
 
-/// Dedicated HTTP client with `.no_proxy()` for localhost `llama-server` requests,
-/// preventing system proxies (e.g. Clash/V2Ray) from hijacking 127.0.0.1.
+/// Dedicated HTTP client with `.no_proxy()` for localhost requests (`llama-server`, Ollama, etc.),
+/// preventing system proxies (e.g. Clash/V2Ray) from hijacking 127.0.0.1/localhost.
 pub fn shared_local_client() -> &'static Client {
     static LOCAL_CLIENT: OnceLock<Client> = OnceLock::new();
     LOCAL_CLIENT.get_or_init(|| {
@@ -67,6 +67,27 @@ pub fn shared_local_client() -> &'static Client {
             .build()
             .unwrap_or_else(|_| Client::new())
     })
+}
+
+fn is_local_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+}
+
+fn client_for_url(url: &str) -> &'static Client {
+    if is_local_url(url) {
+        shared_local_client()
+    } else {
+        shared_http_client()
+    }
+}
+
+fn emit_chunk(app: &AppHandle, event: TranslateChunkEvent) {
+    let _ = app.emit_to("main", "translate:chunk", event);
 }
 
 fn target_lang_zh_name(code: &str) -> &'static str {
@@ -119,8 +140,8 @@ pub async fn translate_stream(
     };
 
     if let Err(err) = result {
-        let _ = app.emit(
-            "translate:chunk",
+        emit_chunk(
+            &app,
             TranslateChunkEvent {
                 request_id,
                 delta: String::new(),
@@ -131,23 +152,20 @@ pub async fn translate_stream(
     }
 }
 
-fn process_sse_line(app: &AppHandle, request_id: &str, raw_line: &str) -> Result<bool, String> {
+enum SseLineAction {
+    Continue,
+    Delta(String),
+    Done,
+}
+
+fn parse_sse_line(raw_line: &str) -> Result<SseLineAction, String> {
     let line = raw_line.trim();
     if !line.starts_with("data:") {
-        return Ok(false);
+        return Ok(SseLineAction::Continue);
     }
     let data = line.trim_start_matches("data:").trim();
     if data == "[DONE]" {
-        let _ = app.emit(
-            "translate:chunk",
-            TranslateChunkEvent {
-                request_id: request_id.to_string(),
-                delta: String::new(),
-                done: true,
-                error: None,
-            },
-        );
-        return Ok(true);
+        return Ok(SseLineAction::Done);
     }
 
     if let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(data) {
@@ -157,18 +175,10 @@ fn process_sse_line(app: &AppHandle, request_id: &str, raw_line: &str) -> Result
             .and_then(|c| c.delta.content.clone())
         {
             if !delta.is_empty() {
-                let _ = app.emit(
-                    "translate:chunk",
-                    TranslateChunkEvent {
-                        request_id: request_id.to_string(),
-                        delta,
-                        done: false,
-                        error: None,
-                    },
-                );
+                return Ok(SseLineAction::Delta(delta));
             }
         }
-        return Ok(false);
+        return Ok(SseLineAction::Continue);
     }
 
     // Surface embedded error objects sent over HTTP 200 SSE streams
@@ -181,11 +191,12 @@ fn process_sse_line(app: &AppHandle, request_id: &str, raw_line: &str) -> Result
         }
     }
 
-    Ok(false)
+    Ok(SseLineAction::Continue)
 }
 
-/// Byte-buffered SSE line parser: splits on `b'\n'` before UTF-8 decoding so multibyte
-/// CJK/emoji characters spanning TCP chunks are never corrupted into U+FFFD.
+/// Byte-buffered SSE line parser with ~35ms chunk batching targeted to `"main"` window:
+/// splits on `b'\n'` before UTF-8 decoding so multibyte CJK/emoji characters spanning TCP
+/// chunks are never corrupted, while preventing per-token IPC flooding.
 async fn consume_openai_sse(
     app: &AppHandle,
     request_id: &str,
@@ -193,6 +204,9 @@ async fn consume_openai_sse(
 ) -> Result<(), String> {
     let mut stream = response.bytes_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut pending_delta = String::new();
+    let mut last_flush = std::time::Instant::now();
+    let flush_interval = Duration::from_millis(35);
 
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(45), stream.next())
         .await
@@ -204,8 +218,35 @@ async fn consume_openai_sse(
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&line_bytes);
-            if process_sse_line(app, request_id, &line)? {
-                return Ok(());
+            match parse_sse_line(&line)? {
+                SseLineAction::Continue => {}
+                SseLineAction::Delta(delta) => {
+                    pending_delta.push_str(&delta);
+                    if last_flush.elapsed() >= flush_interval {
+                        emit_chunk(
+                            app,
+                            TranslateChunkEvent {
+                                request_id: request_id.to_string(),
+                                delta: std::mem::take(&mut pending_delta),
+                                done: false,
+                                error: None,
+                            },
+                        );
+                        last_flush = std::time::Instant::now();
+                    }
+                }
+                SseLineAction::Done => {
+                    emit_chunk(
+                        app,
+                        TranslateChunkEvent {
+                            request_id: request_id.to_string(),
+                            delta: std::mem::take(&mut pending_delta),
+                            done: true,
+                            error: None,
+                        },
+                    );
+                    return Ok(());
+                }
             }
         }
     }
@@ -213,16 +254,16 @@ async fn consume_openai_sse(
     // Flush any remaining trailing line without '\n'
     if !buf.is_empty() {
         let line = String::from_utf8_lossy(&buf);
-        if process_sse_line(app, request_id, &line)? {
-            return Ok(());
+        if let SseLineAction::Delta(delta) = parse_sse_line(&line)? {
+            pending_delta.push_str(&delta);
         }
     }
 
-    let _ = app.emit(
-        "translate:chunk",
+    emit_chunk(
+        app,
         TranslateChunkEvent {
             request_id: request_id.to_string(),
-            delta: String::new(),
+            delta: pending_delta,
             done: true,
             error: None,
         },
@@ -322,7 +363,7 @@ async fn translate_openai_stream(
 
     let response = tokio::time::timeout(
         Duration::from_secs(30),
-        shared_http_client()
+        client_for_url(&endpoint)
             .post(&endpoint)
             .bearer_auth(provider.api_key.trim())
             .json(&json!({
@@ -405,8 +446,8 @@ async fn translate_deepl(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let _ = app.emit(
-        "translate:chunk",
+    emit_chunk(
+        app,
         TranslateChunkEvent {
             request_id: request_id.to_string(),
             delta: translated,
@@ -432,7 +473,7 @@ pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String
                 "{}/chat/completions",
                 provider.base_url.trim_end_matches('/')
             );
-            let resp = shared_http_client()
+            let resp = client_for_url(&endpoint)
                 .post(&endpoint)
                 .timeout(Duration::from_secs(12))
                 .bearer_auth(provider.api_key.trim())

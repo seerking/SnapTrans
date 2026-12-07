@@ -46,6 +46,7 @@ export function TranslatorCard() {
     setActiveProvider,
     translate,
     stopTranslation,
+    setErrorMessage,
     clear,
     navigateHistory,
   } = useAppStore();
@@ -98,7 +99,7 @@ export function TranslatorCard() {
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white/95 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-900/95">
+    <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-2xl dark:border-slate-700/80 dark:bg-slate-900">
       {/* Draggable Title Bar */}
       <header
         data-tauri-drag-region
@@ -288,7 +289,7 @@ export function TranslatorCard() {
             </div>
 
             <div className="flex items-center gap-1.5">
-              {sourceText && (
+              {(sourceText || errorMessage) && (
                 <button
                   type="button"
                   onClick={clear}
@@ -357,8 +358,16 @@ export function TranslatorCard() {
           </div>
 
           {errorMessage ? (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
-              {errorMessage}
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+              <span className="flex-1 break-words">{errorMessage}</span>
+              <button
+                type="button"
+                onClick={() => setErrorMessage(null)}
+                title="关闭提示"
+                className="shrink-0 rounded p-0.5 text-rose-400 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-900/50"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           ) : translatedText ? (
             <div className="flex-1 whitespace-pre-wrap text-sm leading-relaxed text-slate-800 dark:text-slate-100">

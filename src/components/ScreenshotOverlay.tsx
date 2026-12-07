@@ -3,6 +3,8 @@ import {
   captureAndOcrRegion,
   closeScreenshotOverlay,
   fetchScreenshotBmpBlobUrl,
+  getOverlayMeta,
+  showScreenshotOverlay,
   subscribeOverlayActivate,
   subscribeOverlayClear,
 } from "../services/tauri";
@@ -37,6 +39,23 @@ export function ScreenshotOverlay() {
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
 
+    const activateWithPayload = async (payload: PhysicalDims) => {
+      setStart(null);
+      setCurrent(null);
+      setBusy(false);
+      setDims(payload);
+      try {
+        const url = await fetchScreenshotBmpBlobUrl();
+        if (!cancelled) {
+          replaceBlobUrl(url);
+        } else if (url) {
+          URL.revokeObjectURL(url);
+        }
+      } catch {
+        await closeScreenshotOverlay();
+      }
+    };
+
     const register = (p: Promise<() => void>) => {
       void p.then((fn) => {
         if (cancelled) fn();
@@ -44,20 +63,7 @@ export function ScreenshotOverlay() {
       });
     };
 
-    register(
-      subscribeOverlayActivate(async (payload) => {
-        setStart(null);
-        setCurrent(null);
-        setBusy(false);
-        setDims(payload);
-        try {
-          const url = await fetchScreenshotBmpBlobUrl();
-          if (!cancelled) replaceBlobUrl(url);
-        } catch {
-          await closeScreenshotOverlay();
-        }
-      })
-    );
+    register(subscribeOverlayActivate(activateWithPayload));
 
     register(
       subscribeOverlayClear(() => {
@@ -67,6 +73,13 @@ export function ScreenshotOverlay() {
         replaceBlobUrl("");
       })
     );
+
+    // Cold-mount recovery: if overlay:activate fired before our listener registered, pull meta now
+    void getOverlayMeta().then((meta) => {
+      if (!cancelled && meta && !blobUrlRef.current) {
+        void activateWithPayload(meta);
+      }
+    });
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -107,8 +120,8 @@ export function ScreenshotOverlay() {
     void closeScreenshotOverlay();
   };
 
-  const handleMouseUp = async () => {
-    if (busy) return;
+  const handleMouseUp = async (e: React.MouseEvent) => {
+    if (e.button !== 0 || busy) return;
     if (!rect || rect.width < 8 || rect.height < 8) {
       setStart(null);
       setCurrent(null);
@@ -140,18 +153,14 @@ export function ScreenshotOverlay() {
   return (
     <div
       onMouseDown={(e) => {
-        if (busy) return;
-        if (e.button === 2) {
-          handleRightCancel();
-          return;
-        }
+        if (busy || e.button !== 0) return;
         setStart({ x: e.clientX, y: e.clientY });
         setCurrent({ x: e.clientX, y: e.clientY });
       }}
       onMouseMove={(e) => {
         if (start && !busy) setCurrent({ x: e.clientX, y: e.clientY });
       }}
-      onMouseUp={() => void handleMouseUp()}
+      onMouseUp={(e) => void handleMouseUp(e)}
       onContextMenu={(e) => {
         e.preventDefault();
         handleRightCancel();
@@ -163,6 +172,7 @@ export function ScreenshotOverlay() {
           src={blobUrl}
           alt=""
           draggable={false}
+          onLoad={() => void showScreenshotOverlay()}
           className="pointer-events-none fixed inset-0 h-full w-full object-fill"
         />
       )}
