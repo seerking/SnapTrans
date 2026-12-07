@@ -10,9 +10,12 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::task::AbortHandle;
 
 use crate::capture::{self, CapturedScreen, OcrRegion};
-use crate::config::{self, AppConfig, ProviderConfig};
+use crate::config::{self, AppConfig, OcrEngineKind, ProviderConfig};
 use crate::local_llm::{LocalLlmManager, LocalLlmStatus};
-use crate::ocr;
+use crate::ocr::{
+    self,
+    rapid::{RapidOcrManager, RapidOcrStatus},
+};
 use crate::providers;
 use crate::security;
 use crate::shortcuts;
@@ -30,6 +33,7 @@ pub struct AppState {
     pub badge_anchor: Mutex<Option<(i32, i32)>>,
     pub badge_generation: AtomicU64,
     pub local_llm: LocalLlmManager,
+    pub rapid_ocr: RapidOcrManager,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -498,9 +502,32 @@ pub async fn capture_and_ocr(app: AppHandle, region: OcrRegion) -> Result<String
         captured.bounds.y + region.y + region.height as i32,
     );
 
+    let preferred_engine = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .map(|c| c.ocr_engine.clone())
+        .unwrap_or_default();
+    let app_for_ocr = app.clone();
+
     let ocr_res = tokio::task::spawn_blocking(move || {
         let (cropped, cw, ch) = captured.crop_bgra8(&region)?;
-        ocr::recognize_bgra8(&cropped, cw, ch)
+        let st = app_for_ocr.state::<AppState>();
+
+        if preferred_engine == OcrEngineKind::RapidOcr && st.rapid_ocr.is_installed(&app_for_ocr) {
+            match st
+                .rapid_ocr
+                .recognize_bgra8_blocking(&app_for_ocr, &cropped, cw, ch)
+            {
+                Ok(text) => return Ok(text),
+                Err(_) => {
+                    // Seamless fallback to built-in Windows OCR if RapidOCR fails
+                    return ocr::recognize_windows_bgra8(&cropped, cw, ch);
+                }
+            }
+        }
+
+        ocr::recognize_windows_bgra8(&cropped, cw, ch)
     })
     .await
     .map_err(|e| format!("OCR 线程异常: {e}"))
@@ -732,4 +759,38 @@ pub async fn trigger_selection_from_badge(
 #[tauri::command]
 pub async fn test_provider_connection(provider: ProviderConfig) -> Result<String, String> {
     providers::test_connection(&provider).await
+}
+
+#[tauri::command]
+pub fn get_rapid_ocr_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RapidOcrStatus, String> {
+    state.rapid_ocr.status(&app)
+}
+
+#[tauri::command]
+pub async fn install_rapid_ocr(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mirror: String,
+) -> Result<RapidOcrStatus, String> {
+    state.rapid_ocr.install(&app, &mirror).await
+}
+
+#[tauri::command]
+pub fn stop_rapid_ocr(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RapidOcrStatus, String> {
+    state.rapid_ocr.stop();
+    state.rapid_ocr.status(&app)
+}
+
+#[tauri::command]
+pub fn delete_rapid_ocr(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RapidOcrStatus, String> {
+    state.rapid_ocr.delete(&app)
 }

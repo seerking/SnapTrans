@@ -5,6 +5,8 @@ import {
   type LocalLlmProgressEvent,
   type LocalLlmStatus,
   type ProviderConfig,
+  type RapidOcrProgressEvent,
+  type RapidOcrStatus,
   type TranslateChunkEvent,
   type UpdateInfo,
   type UpdateProgressEvent,
@@ -13,9 +15,12 @@ import {
   cancelTranslation,
   checkUpdate,
   deleteLocalHunyuanModel,
+  deleteRapidOcr,
   downloadAndInstallUpdate,
   getLocalLlmStatus,
+  getRapidOcrStatus,
   installLocalHunyuan,
+  installRapidOcr,
   loadConfig,
   requestTranslation,
   saveConfig,
@@ -23,6 +28,7 @@ import {
   setAutoHideSuspended,
   startLocalHunyuan,
   stopLocalHunyuan,
+  stopRapidOcr,
 } from "../services/tauri";
 
 export type ActiveView = "translator" | "settings";
@@ -75,6 +81,11 @@ interface AppState {
   localLlmProgress: LocalLlmProgressEvent | null;
   localLlmError: string | null;
 
+  rapidOcrStatus: RapidOcrStatus | null;
+  rapidOcrBusy: boolean;
+  rapidOcrProgress: RapidOcrProgressEvent | null;
+  rapidOcrError: string | null;
+
   init: () => Promise<void>;
   setActiveView: (view: ActiveView) => void;
   togglePinned: () => Promise<void>;
@@ -104,6 +115,13 @@ interface AppState {
   deleteHunyuan: () => Promise<void>;
   setLocalLlmProgress: (progress: LocalLlmProgressEvent | null) => void;
   setLocalLlmStatus: (status: LocalLlmStatus) => void;
+
+  refreshRapidOcrStatus: () => Promise<void>;
+  installRapidOcrEngine: (mirror: "github" | "gh_proxy") => Promise<void>;
+  stopRapidOcrEngine: () => Promise<void>;
+  deleteRapidOcrEngine: () => Promise<void>;
+  setRapidOcrProgress: (progress: RapidOcrProgressEvent | null) => void;
+  setRapidOcrStatus: (status: RapidOcrStatus) => void;
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -132,16 +150,26 @@ export const useAppStore = create<AppState>((set, get) => ({
   localLlmProgress: null,
   localLlmError: null,
 
+  rapidOcrStatus: null,
+  rapidOcrBusy: false,
+  rapidOcrProgress: null,
+  rapidOcrError: null,
+
   init: async () => {
     const config = await loadConfig();
     set({ config, configLoaded: true });
     void get().refreshLocalLlmStatus();
+    void get().refreshRapidOcrStatus();
     void get().checkForUpdates(true);
   },
 
   setActiveView: (view) => {
     set({ activeView: view });
-    const keepVisible = view === "settings" || get().localLlmBusy || Boolean(get().updateProgress);
+    const keepVisible =
+      view === "settings" ||
+      get().localLlmBusy ||
+      get().rapidOcrBusy ||
+      Boolean(get().updateProgress);
     void setAutoHideSuspended(keepVisible);
   },
 
@@ -482,4 +510,75 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setLocalLlmProgress: (progress) => set({ localLlmProgress: progress }),
   setLocalLlmStatus: (status) => set({ localLlmStatus: status }),
+
+  refreshRapidOcrStatus: async () => {
+    try {
+      const st = await getRapidOcrStatus();
+      set({ rapidOcrStatus: st });
+    } catch {
+      // ignore in browser preview
+    }
+  },
+
+  installRapidOcrEngine: async (mirror) => {
+    if (get().rapidOcrBusy) return;
+    set({
+      rapidOcrBusy: true,
+      rapidOcrError: null,
+      rapidOcrProgress: {
+        stage: "downloading",
+        downloaded: 0,
+        total: 0,
+        percent: 0,
+        message: "正在初始化 RapidOCR 下载...",
+      },
+    });
+    void setAutoHideSuspended(true);
+    try {
+      const st = await installRapidOcr(mirror);
+      set({ rapidOcrStatus: st, rapidOcrProgress: null, rapidOcrBusy: false });
+      await get().updateConfig({ ocrEngine: "rapid_ocr" });
+    } catch (err) {
+      set({
+        rapidOcrBusy: false,
+        rapidOcrProgress: null,
+        rapidOcrError: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (get().activeView !== "settings" && !get().localLlmBusy) {
+        void setAutoHideSuspended(false);
+      }
+    }
+  },
+
+  stopRapidOcrEngine: async () => {
+    if (get().rapidOcrBusy) return;
+    set({ rapidOcrBusy: true, rapidOcrError: null });
+    try {
+      const st = await stopRapidOcr();
+      set({ rapidOcrStatus: st, rapidOcrBusy: false });
+    } catch (err) {
+      set({
+        rapidOcrBusy: false,
+        rapidOcrError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  deleteRapidOcrEngine: async () => {
+    if (get().rapidOcrBusy) return;
+    set({ rapidOcrBusy: true, rapidOcrError: null });
+    try {
+      const st = await deleteRapidOcr();
+      set({ rapidOcrStatus: st, rapidOcrBusy: false });
+    } catch (err) {
+      set({
+        rapidOcrBusy: false,
+        rapidOcrError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  setRapidOcrProgress: (progress) => set({ rapidOcrProgress: progress }),
+  setRapidOcrStatus: (status) => set({ rapidOcrStatus: status }),
 }));

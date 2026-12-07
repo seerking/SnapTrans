@@ -239,9 +239,10 @@ pub async fn download_and_install(
         },
     );
 
-    // Explicitly stop local llama-server before exiting for installer
+    // Explicitly stop local sidecar processes before exiting for installer
     if let Some(state) = app.try_state::<AppState>() {
         state.local_llm.stop();
+        state.rapid_ocr.stop();
     }
 
     #[cfg(target_os = "windows")]

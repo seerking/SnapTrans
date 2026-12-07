@@ -7,6 +7,8 @@ import {
   subscribeIncomingText,
   subscribeLocalLlmProgress,
   subscribeLocalLlmStatus,
+  subscribeRapidOcrProgress,
+  subscribeRapidOcrStatus,
   subscribeSystemError,
   subscribeTranslateChunks,
   subscribeUpdateProgress,
@@ -23,6 +25,8 @@ export default function App() {
     setErrorMessage,
     setLocalLlmProgress,
     setLocalLlmStatus,
+    setRapidOcrProgress,
+    setRapidOcrStatus,
   } = useAppStore();
 
   useEffect(() => {
@@ -52,6 +56,8 @@ export default function App() {
     register(subscribeSystemError(setErrorMessage));
     register(subscribeLocalLlmProgress(setLocalLlmProgress));
     register(subscribeLocalLlmStatus(setLocalLlmStatus));
+    register(subscribeRapidOcrProgress(setRapidOcrProgress));
+    register(subscribeRapidOcrStatus(setRapidOcrStatus));
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -80,6 +86,8 @@ export default function App() {
     setErrorMessage,
     setLocalLlmProgress,
     setLocalLlmStatus,
+    setRapidOcrProgress,
+    setRapidOcrStatus,
   ]);
 
   return (

@@ -1,5 +1,6 @@
 export type ProviderKind = "openai_compatible" | "deepl" | "local_hunyuan";
 export type SelectionMode = "badge" | "auto" | "shortcut_only";
+export type OcrEngineKind = "rapid_ocr" | "windows_ocr";
 
 export interface ProviderConfig {
   id: string;
@@ -24,6 +25,7 @@ export interface AppConfig {
   targetLang: string;
   mouseSelectionTranslate: boolean;
   selectionMode: SelectionMode;
+  ocrEngine: OcrEngineKind;
   clipboardWatch: boolean;
   autoHideOnBlur: boolean;
   launchAtStartup: boolean;
@@ -86,6 +88,20 @@ export interface LocalLlmProgressEvent {
   message: string;
 }
 
+export interface RapidOcrStatus {
+  installed: boolean;
+  running: boolean;
+  dirSizeBytes: number;
+}
+
+export interface RapidOcrProgressEvent {
+  stage: "downloading" | "extracting" | "done" | string;
+  downloaded: number;
+  total: number;
+  percent: number;
+  message: string;
+}
+
 export const LANGUAGES = [
   { code: "auto", label: "自动检测" },
   { code: "zh-CN", label: "简体中文" },
@@ -104,6 +120,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   targetLang: "zh-CN",
   mouseSelectionTranslate: true,
   selectionMode: "badge",
+  ocrEngine: "rapid_ocr",
   clipboardWatch: false,
   autoHideOnBlur: true,
   launchAtStartup: false,

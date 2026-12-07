@@ -1,7 +1,6 @@
-/// OCR module backed by Windows native `Windows.Media.Ocr` on Windows targets.
-///
-/// Handles COM MTA initialization, automatic downscaling above `MaxImageDimension`,
-/// and CJK/English line cleanup.
+pub mod rapid;
+
+/// OCR module: primary offline RapidOCR (PP-OCR ONNX) with zero-dependency Windows.Media.Ocr fallback.
 
 #[cfg(target_os = "windows")]
 fn is_cjk(c: char) -> bool {
@@ -11,7 +10,6 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
-/// Removes spurious spaces Windows OCR inserts between CJK characters.
 #[cfg(target_os = "windows")]
 fn clean_ocr_line(line: &str) -> String {
     let chars: Vec<char> = line.trim().chars().collect();
@@ -28,12 +26,8 @@ fn clean_ocr_line(line: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn downscale_bgra8(src: &[u8], w: u32, h: u32, max_dim: u32) -> (Vec<u8>, u32, u32) {
-    let scale = (max_dim as f64) / (w.max(h) as f64);
-    let nw = ((w as f64) * scale).round().max(1.0) as u32;
-    let nh = ((h as f64) * scale).round().max(1.0) as u32;
+fn scale_bgra8(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> (Vec<u8>, u32, u32) {
     let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
-
     for y in 0..nh {
         let sy = ((y as u64) * (h as u64) / (nh as u64)).min((h - 1) as u64) as usize;
         for x in 0..nw {
@@ -47,7 +41,7 @@ fn downscale_bgra8(src: &[u8], w: u32, h: u32, max_dim: u32) -> (Vec<u8>, u32, u
 }
 
 #[cfg(target_os = "windows")]
-pub fn recognize_bgra8(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
+pub fn recognize_windows_bgra8(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
@@ -62,12 +56,17 @@ pub fn recognize_bgra8(bgra: &[u8], width: u32, height: u32) -> Result<String, S
 
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(512);
     let (mut pixels, w, h) = if width > max_dim || height > max_dim {
-        downscale_bgra8(bgra, width, height, max_dim)
+        let scale = (max_dim as f64) / (width.max(height) as f64);
+        let nw = ((width as f64) * scale).round().max(1.0) as u32;
+        let nh = ((height as f64) * scale).round().max(1.0) as u32;
+        scale_bgra8(bgra, width, height, nw, nh)
+    } else if height < 120 && width * 2 <= max_dim && height * 2 <= max_dim {
+        // 2x upscale small single-line/caption crops to improve Windows OCR accuracy
+        scale_bgra8(bgra, width, height, width * 2, height * 2)
     } else {
         (bgra.to_vec(), width, height)
     };
 
-    // Ensure opaque alpha for GDI 32-bit BI_RGB pixels
     for px in pixels.chunks_exact_mut(4) {
         px[3] = 0xFF;
     }
@@ -125,7 +124,7 @@ pub fn recognize_bgra8(bgra: &[u8], width: u32, height: u32) -> Result<String, S
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn recognize_bgra8(_bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
+pub fn recognize_windows_bgra8(_bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
     Err(format!(
         "Windows.Media.Ocr 仅支持 Windows 平台（当前请求区域: {width}x{height}）"
     ))

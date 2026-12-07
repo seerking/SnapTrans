@@ -34,6 +34,21 @@ impl Default for SelectionMode {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEngineKind {
+    /// Offline RapidOCR (PP-OCR ONNX sidecar), falls back to Windows OCR if not installed
+    RapidOcr,
+    /// Zero-dependency built-in Windows.Media.Ocr
+    WindowsOcr,
+}
+
+impl Default for OcrEngineKind {
+    fn default() -> Self {
+        Self::RapidOcr
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
@@ -65,6 +80,8 @@ pub struct AppConfig {
     pub mouse_selection_translate: bool,
     #[serde(default)]
     pub selection_mode: SelectionMode,
+    #[serde(default)]
+    pub ocr_engine: OcrEngineKind,
     pub clipboard_watch: bool,
     pub auto_hide_on_blur: bool,
     pub launch_at_startup: bool,
@@ -93,6 +110,7 @@ impl Default for AppConfig {
             target_lang: "zh-CN".into(),
             mouse_selection_translate: true,
             selection_mode: SelectionMode::Badge,
+            ocr_engine: OcrEngineKind::RapidOcr,
             clipboard_watch: false,
             auto_hide_on_blur: true,
             launch_at_startup: false,

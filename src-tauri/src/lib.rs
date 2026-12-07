@@ -18,6 +18,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use commands::AppState;
 use local_llm::LocalLlmManager;
+use ocr::rapid::RapidOcrManager;
 
 fn spawn_clipboard_watcher(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
@@ -67,12 +68,13 @@ fn spawn_clipboard_watcher(app: tauri::AppHandle) {
     });
 }
 
-fn spawn_local_llm_idle_watchdog(app: tauri::AppHandle) {
+fn spawn_idle_watchdog(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let state = app.state::<AppState>();
             state.local_llm.stop_if_idle(&app);
+            state.rapid_ocr.stop_if_idle(&app);
         }
     });
 }
@@ -104,13 +106,14 @@ pub fn run() {
                 badge_anchor: Mutex::new(None),
                 badge_generation: AtomicU64::new(0),
                 local_llm: LocalLlmManager::default(),
+                rapid_ocr: RapidOcrManager::default(),
             });
 
             tray::setup_tray(app.handle())?;
 
             let _ = shortcuts::reload_shortcuts(app.handle(), &initial_shortcuts);
             spawn_clipboard_watcher(app.handle().clone());
-            spawn_local_llm_idle_watchdog(app.handle().clone());
+            spawn_idle_watchdog(app.handle().clone());
             mouse_hook::start_mouse_selection_hook(app.handle().clone());
             commands::prewarm_overlay_window(app.handle().clone());
             commands::prewarm_trigger_window(app.handle().clone());
@@ -170,6 +173,10 @@ pub fn run() {
             commands::start_local_hunyuan,
             commands::stop_local_hunyuan,
             commands::delete_local_hunyuan_model,
+            commands::get_rapid_ocr_status,
+            commands::install_rapid_ocr,
+            commands::stop_rapid_ocr,
+            commands::delete_rapid_ocr,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnapTrans");
@@ -178,6 +185,7 @@ pub fn run() {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.local_llm.stop();
+                state.rapid_ocr.stop();
             }
         }
     });

@@ -7,6 +7,8 @@ import {
   type LocalLlmStatus,
   type OcrRegion,
   type ProviderConfig,
+  type RapidOcrProgressEvent,
+  type RapidOcrStatus,
   type TranslateChunkEvent,
   type UpdateInfo,
   type UpdateProgressEvent,
@@ -299,4 +301,52 @@ export async function testProviderConnection(
     return "预览模式：连接正常 (12 ms)";
   }
   return invoke<string>("test_provider_connection", { provider });
+}
+
+export async function getRapidOcrStatus(): Promise<RapidOcrStatus> {
+  if (!isTauriRuntime()) {
+    return { installed: false, running: false, dirSizeBytes: 0 };
+  }
+  return invoke<RapidOcrStatus>("get_rapid_ocr_status");
+}
+
+export async function installRapidOcr(
+  mirror: "github" | "gh_proxy"
+): Promise<RapidOcrStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持下载 RapidOCR");
+  }
+  return invoke<RapidOcrStatus>("install_rapid_ocr", { mirror });
+}
+
+export async function stopRapidOcr(): Promise<RapidOcrStatus> {
+  if (!isTauriRuntime()) {
+    return getRapidOcrStatus();
+  }
+  return invoke<RapidOcrStatus>("stop_rapid_ocr");
+}
+
+export async function deleteRapidOcr(): Promise<RapidOcrStatus> {
+  if (!isTauriRuntime()) {
+    return getRapidOcrStatus();
+  }
+  return invoke<RapidOcrStatus>("delete_rapid_ocr");
+}
+
+export async function subscribeRapidOcrProgress(
+  handler: (event: RapidOcrProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<RapidOcrProgressEvent>("rapid_ocr:progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function subscribeRapidOcrStatus(
+  handler: (status: RapidOcrStatus) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<RapidOcrStatus>("rapid_ocr:status", (event) => {
+    handler(event.payload);
+  });
 }
