@@ -1,2 +1,7 @@
-# SnapTrans
-秒译 · SnapTrans
+# SnapTrans · 秒译
+
+> 项目筹建中。
+
+## 说明
+
+仓库已创建，内容待补充。
