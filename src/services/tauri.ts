@@ -4,6 +4,7 @@ import {
   DEFAULT_CONFIG,
   type AppConfig,
   type OcrRegion,
+  type ScreenshotBackgroundPayload,
   type TranslateChunkEvent,
   type UpdateInfo,
   type UpdateProgressEvent,
@@ -66,6 +67,17 @@ export async function closeScreenshotOverlay(): Promise<void> {
     return;
   }
   await invoke("close_screenshot_overlay");
+}
+
+export async function getScreenshotBackground(): Promise<ScreenshotBackgroundPayload> {
+  if (!isTauriRuntime()) {
+    return {
+      dataUrl: "",
+      physicalWidth: window.innerWidth,
+      physicalHeight: window.innerHeight,
+    };
+  }
+  return invoke<ScreenshotBackgroundPayload>("get_screenshot_background");
 }
 
 export async function captureAndOcrRegion(region: OcrRegion): Promise<string> {
@@ -169,6 +181,17 @@ export async function subscribeUpdateProgress(
     return () => {};
   }
   return listen<UpdateProgressEvent>("update:progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function subscribeSystemError(
+  handler: (message: string) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<string>("snaptrans:error", (event) => {
     handler(event.payload);
   });
 }

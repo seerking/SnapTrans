@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import { captureAndOcrRegion, closeScreenshotOverlay } from "../services/tauri";
+import {
+  captureAndOcrRegion,
+  closeScreenshotOverlay,
+  getScreenshotBackground,
+} from "../services/tauri";
+import type { ScreenshotBackgroundPayload } from "../types/translator";
 
 interface Point {
   x: number;
@@ -7,11 +12,18 @@ interface Point {
 }
 
 export function ScreenshotOverlay() {
+  const [bg, setBg] = useState<ScreenshotBackgroundPayload | null>(null);
   const [start, setStart] = useState<Point | null>(null);
   const [current, setCurrent] = useState<Point | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    void getScreenshotBackground()
+      .then((payload) => setBg(payload))
+      .catch(() => {
+        void closeScreenshotOverlay();
+      });
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -42,12 +54,15 @@ export function ScreenshotOverlay() {
 
     setBusy(true);
     try {
-      const dpr = window.devicePixelRatio || 1;
+      // Scale proportionally to exact physical screen pixels (immune to mixed multi-monitor DPI)
+      const scaleX = bg ? bg.physicalWidth / Math.max(window.innerWidth, 1) : window.devicePixelRatio || 1;
+      const scaleY = bg ? bg.physicalHeight / Math.max(window.innerHeight, 1) : window.devicePixelRatio || 1;
+
       await captureAndOcrRegion({
-        x: Math.round(rect.x * dpr),
-        y: Math.round(rect.y * dpr),
-        width: Math.round(rect.width * dpr),
-        height: Math.round(rect.height * dpr),
+        x: Math.round(rect.x * scaleX),
+        y: Math.round(rect.y * scaleY),
+        width: Math.round(rect.width * scaleX),
+        height: Math.round(rect.height * scaleY),
       });
     } catch {
       await closeScreenshotOverlay();
@@ -75,12 +90,40 @@ export function ScreenshotOverlay() {
         e.preventDefault();
         void closeScreenshotOverlay();
       }}
-      className="relative h-screen w-screen cursor-crosshair bg-slate-950/35 select-none"
+      className="relative h-screen w-screen cursor-crosshair overflow-hidden bg-slate-950 select-none"
     >
-      <div className="pointer-events-none fixed top-4 left-1/2 -translate-x-1/2 rounded-full bg-slate-900/85 px-4 py-1.5 text-xs font-medium text-white shadow-lg">
-        拖拽框选需要翻译的区域 · 右键或 ESC 取消
+      {/* Frozen desktop frame */}
+      {bg && (
+        <img
+          src={bg.dataUrl}
+          alt=""
+          draggable={false}
+          className="pointer-events-none fixed inset-0 h-full w-full object-fill"
+        />
+      )}
+
+      {/* Subtle dim backdrop when not dragging */}
+      {!rect && (
+        <div className="pointer-events-none fixed inset-0 bg-slate-950/30" />
+      )}
+
+      {/* Top instruction & explicit exit button */}
+      <div
+        onMouseDown={(e) => e.stopPropagation()}
+        onMouseUp={(e) => e.stopPropagation()}
+        className="fixed top-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-full bg-slate-900/90 px-4 py-1.5 text-xs font-medium text-white shadow-xl"
+      >
+        <span>拖拽框选需要翻译的区域 · 右键或 ESC 取消</span>
+        <button
+          type="button"
+          onClick={() => void closeScreenshotOverlay()}
+          className="rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] transition hover:bg-rose-500"
+        >
+          退出
+        </button>
       </div>
 
+      {/* Selection cutout */}
       {rect && (
         <div
           style={{
@@ -89,7 +132,7 @@ export function ScreenshotOverlay() {
             width: rect.width,
             height: rect.height,
           }}
-          className="pointer-events-none fixed border-2 border-sky-400 bg-sky-400/10 shadow-[0_0_0_9999px_rgba(2,6,23,0.45)]"
+          className="pointer-events-none fixed z-10 border-2 border-sky-400 bg-transparent shadow-[0_0_0_9999px_rgba(2,6,23,0.48)]"
         >
           <span className="absolute -top-6 left-0 rounded bg-sky-500 px-1.5 py-0.5 font-mono text-[10px] text-white">
             {Math.round(rect.width)} × {Math.round(rect.height)}

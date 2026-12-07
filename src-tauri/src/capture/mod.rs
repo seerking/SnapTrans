@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -56,6 +57,37 @@ impl CapturedScreen {
         }
 
         Ok((out, cw, ch))
+    }
+
+    /// Encodes the captured BGRA8 buffer as a 32-bit top-down BMP data URL (zero compression latency).
+    pub fn to_bmp_data_url(&self) -> String {
+        let w = self.bounds.width;
+        let h = self.bounds.height;
+        let pixel_bytes = self.bgra.len() as u32;
+        let file_size = 54u32.saturating_add(pixel_bytes);
+
+        let mut bmp = Vec::with_capacity(file_size as usize);
+        // BITMAPFILEHEADER (14 bytes)
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+
+        // BITMAPINFOHEADER (40 bytes)
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // header size
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(h as i32)).to_le_bytes()); // negative height => top-down DIB
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&32u16.to_le_bytes()); // bpp (BGRA)
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+        bmp.extend_from_slice(&0i32.to_le_bytes());
+        bmp.extend_from_slice(&0i32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+
+        bmp.extend_from_slice(&self.bgra);
+        format!("data:image/bmp;base64,{}", BASE64.encode(&bmp))
     }
 }
 
@@ -170,7 +202,7 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
     Err("屏幕捕获模块仅支持 Windows 平台".into())
 }
 
-/// Waits until modifier keys (Alt/Ctrl/Shift/Win) are released so SendInput(Ctrl+C) never conflicts.
+/// Waits briefly for modifier keys (Alt/Ctrl/Shift/Win) to release, capped to avoid sluggish UX.
 #[cfg(target_os = "windows")]
 pub fn wait_for_modifiers_release(max_wait_ms: u64) {
     use std::thread;
@@ -197,18 +229,19 @@ pub fn wait_for_modifiers_release(max_wait_ms: u64) {
         if !any_down {
             return;
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn wait_for_modifiers_release(_max_wait_ms: u64) {}
 
-/// Simulates Ctrl+C on Windows to grab the active text selection.
+/// Releases Alt/Shift defensively then simulates Ctrl+C.
 #[cfg(target_os = "windows")]
 pub fn simulate_copy_shortcut() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_C, VK_CONTROL,
+        VK_MENU, VK_SHIFT,
     };
 
     let make_key = |vk, flags| INPUT {
@@ -223,6 +256,8 @@ pub fn simulate_copy_shortcut() {
     };
 
     let inputs = [
+        make_key(VK_MENU, KEYEVENTF_KEYUP),
+        make_key(VK_SHIFT, KEYEVENTF_KEYUP),
         make_key(VK_CONTROL, Default::default()),
         make_key(VK_C, Default::default()),
         make_key(VK_C, KEYEVENTF_KEYUP),
@@ -236,6 +271,28 @@ pub fn simulate_copy_shortcut() {
 
 #[cfg(not(target_os = "windows"))]
 pub fn simulate_copy_shortcut() {}
+
+/// Returns true if the current foreground window belongs to SnapTrans itself.
+#[cfg(target_os = "windows")]
+pub fn is_foreground_our_process() -> bool {
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_foreground_our_process() -> bool {
+    false
+}
 
 /// Returns the current Windows clipboard sequence number to detect real clipboard updates.
 #[cfg(target_os = "windows")]

@@ -21,6 +21,7 @@ export interface AppConfig {
   activeProviderId: string;
   sourceLang: string;
   targetLang: string;
+  mouseSelectionTranslate: boolean;
   clipboardWatch: boolean;
   autoHideOnBlur: boolean;
   launchAtStartup: boolean;
@@ -40,6 +41,12 @@ export interface OcrRegion {
   y: number;
   width: number;
   height: number;
+}
+
+export interface ScreenshotBackgroundPayload {
+  dataUrl: string;
+  physicalWidth: number;
+  physicalHeight: number;
 }
 
 export interface UpdateInfo {
@@ -76,6 +83,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   activeProviderId: "openai-default",
   sourceLang: "auto",
   targetLang: "zh-CN",
+  mouseSelectionTranslate: true,
   clipboardWatch: false,
   autoHideOnBlur: true,
   launchAtStartup: false,

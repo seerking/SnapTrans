@@ -1,28 +1,32 @@
 import { useEffect } from "react";
 import { TranslatorCard } from "./components/TranslatorCard";
 import { SettingsPanel } from "./components/SettingsPanel";
-import { ScreenshotOverlay } from "./components/ScreenshotOverlay";
 import { useAppStore } from "./store/useAppStore";
 import {
   hideCurrentWindow,
   subscribeIncomingText,
+  subscribeSystemError,
   subscribeTranslateChunks,
   subscribeUpdateProgress,
 } from "./services/tauri";
 
 export default function App() {
-  const isOverlayRoute = window.location.hash === "#overlay";
-  const { activeView, init, handleChunkEvent, translate, setUpdateProgress } =
-    useAppStore();
+  const {
+    activeView,
+    init,
+    handleChunkEvent,
+    translate,
+    setUpdateProgress,
+    setErrorMessage,
+  } = useAppStore();
 
   useEffect(() => {
-    if (isOverlayRoute) return;
-
     void init();
 
     let unlistenChunk: (() => void) | undefined;
     let unlistenIncoming: (() => void) | undefined;
     let unlistenUpdate: (() => void) | undefined;
+    let unlistenError: (() => void) | undefined;
 
     void subscribeTranslateChunks(handleChunkEvent).then((fn) => {
       unlistenChunk = fn;
@@ -37,6 +41,11 @@ export default function App() {
     }).then((fn) => {
       unlistenUpdate = fn;
     });
+    void subscribeSystemError((msg) => {
+      setErrorMessage(msg);
+    }).then((fn) => {
+      unlistenError = fn;
+    });
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -49,13 +58,10 @@ export default function App() {
       unlistenChunk?.();
       unlistenIncoming?.();
       unlistenUpdate?.();
+      unlistenError?.();
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [isOverlayRoute, init, handleChunkEvent, translate, setUpdateProgress]);
-
-  if (isOverlayRoute) {
-    return <ScreenshotOverlay />;
-  }
+  }, [init, handleChunkEvent, translate, setUpdateProgress, setErrorMessage]);
 
   return (
     <div className="h-screen w-screen p-1.5">

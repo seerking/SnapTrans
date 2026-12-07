@@ -1,13 +1,14 @@
 mod capture;
 mod commands;
 mod config;
+mod mouse_hook;
 mod ocr;
 mod providers;
 mod shortcuts;
 mod tray;
 mod updater;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{Emitter, Manager, WindowEvent};
@@ -21,7 +22,7 @@ fn spawn_clipboard_watcher(app: tauri::AppHandle) {
         let mut last_text = String::new();
 
         loop {
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
 
             let seq = capture::get_clipboard_sequence_number();
             if seq == last_seq {
@@ -47,7 +48,10 @@ fn spawn_clipboard_watcher(app: tauri::AppHandle) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_text {
                     last_text = trimmed.to_string();
-                    commands::show_main_window(&app);
+                    let app_show = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        commands::show_main_window(&app_show);
+                    });
                     let _ = app.emit("snaptrans:incoming-text", last_text.clone());
                 }
             }
@@ -68,21 +72,29 @@ pub fn run() {
                 config: Mutex::new(loaded),
                 pinned: Mutex::new(false),
                 captured_screen: Mutex::new(None),
+                captured_bmp_url: Mutex::new(None),
                 suppress_clipboard_watch: AtomicBool::new(false),
+                last_shown_ms: AtomicU64::new(0),
             });
 
             tray::setup_tray(app.handle())?;
 
             let _ = shortcuts::reload_shortcuts(app.handle(), &initial_shortcuts);
             spawn_clipboard_watcher(app.handle().clone());
+            mouse_hook::start_mouse_selection_hook(app.handle().clone());
 
-            // Auto-hide main window on blur when not pinned
+            // Auto-hide main window on blur when not pinned, with 350ms grace period after show()
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_handle = main_win.clone();
                 let app_handle = app.handle().clone();
                 main_win.on_window_event(move |event| {
                     if let WindowEvent::Focused(false) = event {
                         let state = app_handle.state::<AppState>();
+                        let elapsed = commands::now_ms()
+                            .saturating_sub(state.last_shown_ms.load(Ordering::SeqCst));
+                        if elapsed < 350 {
+                            return;
+                        }
                         let pinned = state.pinned.lock().map(|p| *p).unwrap_or(false);
                         let auto_hide = state
                             .config
@@ -107,6 +119,7 @@ pub fn run() {
             commands::hide_main_window,
             commands::open_screenshot_overlay,
             commands::close_screenshot_overlay,
+            commands::get_screenshot_background,
             commands::capture_and_ocr,
             commands::capture_selection_text,
             commands::translate_text_stream,

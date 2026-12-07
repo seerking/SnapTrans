@@ -3,6 +3,10 @@ use std::fs;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
@@ -37,6 +41,8 @@ pub struct AppConfig {
     pub active_provider_id: String,
     pub source_lang: String,
     pub target_lang: String,
+    #[serde(default = "default_true")]
+    pub mouse_selection_translate: bool,
     pub clipboard_watch: bool,
     pub auto_hide_on_blur: bool,
     pub launch_at_startup: bool,
@@ -50,6 +56,7 @@ impl Default for AppConfig {
             active_provider_id: "openai-default".into(),
             source_lang: "auto".into(),
             target_lang: "zh-CN".into(),
+            mouse_selection_translate: true,
             clipboard_watch: false,
             auto_hide_on_blur: true,
             launch_at_startup: false,

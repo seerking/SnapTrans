@@ -133,6 +133,17 @@ export function SettingsPanel() {
             <label className="inline-flex items-center gap-2 text-slate-600 dark:text-slate-300">
               <input
                 type="checkbox"
+                checked={config.mouseSelectionTranslate}
+                onChange={(e) =>
+                  void updateConfig({ mouseSelectionTranslate: e.target.checked })
+                }
+                className="rounded accent-sky-500"
+              />
+              鼠标划词自动翻译（拖拽/双击选中即弹出）
+            </label>
+            <label className="inline-flex items-center gap-2 text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
                 checked={config.clipboardWatch}
                 onChange={(e) =>
                   void updateConfig({ clipboardWatch: e.target.checked })
@@ -163,7 +174,7 @@ export function SettingsPanel() {
                 在线更新
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                当前版本：v{updateInfo?.currentVersion ?? "0.2.0"}
+                当前版本：v{updateInfo?.currentVersion ?? "0.2.1"}
                 {updateInfo && !updateInfo.hasUpdate && "（已是最新）"}
               </p>
             </div>

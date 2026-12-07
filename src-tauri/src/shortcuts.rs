@@ -35,7 +35,7 @@ pub fn reload_shortcuts(app: &AppHandle, shortcuts: &ShortcutConfig) -> Result<(
             if event.state == ShortcutState::Pressed {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = commands::open_screenshot_overlay_async(handle).await;
+                    let _ = commands::open_screenshot_overlay(handle).await;
                 });
             }
         })

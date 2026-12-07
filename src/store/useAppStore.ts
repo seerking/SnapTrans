@@ -46,6 +46,7 @@ interface AppState {
   removeProvider: (providerId: string) => Promise<void>;
   translate: (overrideText?: string) => Promise<void>;
   handleChunkEvent: (event: TranslateChunkEvent) => void;
+  setErrorMessage: (message: string | null) => void;
   clear: () => void;
 
   checkForUpdates: (silent?: boolean) => Promise<void>;
@@ -190,6 +191,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       isTranslating: !event.done,
     }));
   },
+
+  setErrorMessage: (message) =>
+    set({
+      errorMessage: message,
+      isTranslating: false,
+      activeView: "translator",
+    }),
 
   clear: () =>
     set({
