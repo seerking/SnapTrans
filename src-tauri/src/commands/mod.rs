@@ -508,7 +508,7 @@ pub async fn translate_text_stream(
     }
 
     let req_id_clone = request_id.clone();
-    let join_handle = tauri::async_runtime::spawn(async move {
+    let join_handle = tokio::spawn(async move {
         providers::translate_stream(app, provider, req_id_clone, text, source_lang, target_lang)
             .await;
     });

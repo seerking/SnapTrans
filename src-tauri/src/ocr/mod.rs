@@ -48,7 +48,7 @@ fn downscale_bgra8(src: &[u8], w: u32, h: u32, max_dim: u32) -> (Vec<u8>, u32, u
 
 #[cfg(target_os = "windows")]
 pub fn recognize_bgra8(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
-    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -61,11 +61,16 @@ pub fn recognize_bgra8(bgra: &[u8], width: u32, height: u32) -> Result<String, S
         .map_err(|e| format!("无法初始化 Windows OCR 引擎: {e}"))?;
 
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(512);
-    let (pixels, w, h) = if width > max_dim || height > max_dim {
+    let (mut pixels, w, h) = if width > max_dim || height > max_dim {
         downscale_bgra8(bgra, width, height, max_dim)
     } else {
         (bgra.to_vec(), width, height)
     };
+
+    // Ensure opaque alpha for GDI 32-bit BI_RGB pixels
+    for px in pixels.chunks_exact_mut(4) {
+        px[3] = 0xFF;
+    }
 
     let writer = DataWriter::new().map_err(|e| format!("DataWriter 创建失败: {e}"))?;
     writer
@@ -75,12 +80,11 @@ pub fn recognize_bgra8(bgra: &[u8], width: u32, height: u32) -> Result<String, S
         .DetachBuffer()
         .map_err(|e| format!("DetachBuffer 失败: {e}"))?;
 
-    let bitmap = SoftwareBitmap::CreateCopyFromBufferWithAlpha(
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
         w as i32,
         h as i32,
-        BitmapAlphaMode::Ignore,
     )
     .map_err(|e| format!("创建 SoftwareBitmap 失败: {e}"))?;
 
