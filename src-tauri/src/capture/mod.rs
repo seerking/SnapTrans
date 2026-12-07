@@ -235,12 +235,12 @@ pub fn wait_for_modifiers_release(max_wait_ms: u64) {
 #[cfg(not(target_os = "windows"))]
 pub fn wait_for_modifiers_release(_max_wait_ms: u64) {}
 
-/// Releases Alt/Shift defensively then simulates Ctrl+C.
+/// Releases Alt/Shift only if currently held down, then simulates a clean Ctrl+C.
 #[cfg(target_os = "windows")]
 pub fn simulate_copy_shortcut() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_C, VK_CONTROL,
-        VK_MENU, VK_SHIFT,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        VK_C, VK_CONTROL, VK_MENU, VK_SHIFT,
     };
 
     let make_key = |vk, flags| INPUT {
@@ -254,16 +254,18 @@ pub fn simulate_copy_shortcut() {
         },
     };
 
-    let inputs = [
-        make_key(VK_MENU, KEYEVENTF_KEYUP),
-        make_key(VK_SHIFT, KEYEVENTF_KEYUP),
-        make_key(VK_CONTROL, Default::default()),
-        make_key(VK_C, Default::default()),
-        make_key(VK_C, KEYEVENTF_KEYUP),
-        make_key(VK_CONTROL, KEYEVENTF_KEYUP),
-    ];
-
+    let mut inputs = Vec::with_capacity(6);
     unsafe {
+        if (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
+            inputs.push(make_key(VK_MENU, KEYEVENTF_KEYUP));
+        }
+        if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+            inputs.push(make_key(VK_SHIFT, KEYEVENTF_KEYUP));
+        }
+        inputs.push(make_key(VK_CONTROL, Default::default()));
+        inputs.push(make_key(VK_C, Default::default()));
+        inputs.push(make_key(VK_C, KEYEVENTF_KEYUP));
+        inputs.push(make_key(VK_CONTROL, KEYEVENTF_KEYUP));
         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
 }
