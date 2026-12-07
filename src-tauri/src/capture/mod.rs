@@ -1,16 +1,98 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct OcrRegion {
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct VirtualScreenBounds {
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
 }
 
-/// Captures a screen region as BGRA8 pixels using Win32 GDI BitBlt on Windows.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OcrRegion {
+    /// Physical pixel X relative to the overlay window's top-left corner
+    pub x: i32,
+    /// Physical pixel Y relative to the overlay window's top-left corner
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedScreen {
+    pub bounds: VirtualScreenBounds,
+    pub bgra: Vec<u8>,
+}
+
+impl CapturedScreen {
+    /// Crops a sub-region (relative to `bounds` origin) with safe clamping.
+    pub fn crop_bgra8(&self, region: &OcrRegion) -> Result<(Vec<u8>, u32, u32), String> {
+        let max_w = self.bounds.width as i32;
+        let max_h = self.bounds.height as i32;
+
+        let x0 = region.x.clamp(0, max_w);
+        let y0 = region.y.clamp(0, max_h);
+        let x1 = (region.x + region.width as i32).clamp(0, max_w);
+        let y1 = (region.y + region.height as i32).clamp(0, max_h);
+
+        let cw = (x1 - x0) as u32;
+        let ch = (y1 - y0) as u32;
+        if cw < 4 || ch < 4 {
+            return Err("选区过小，请重新框选".into());
+        }
+
+        let stride = (self.bounds.width as usize) * 4;
+        let row_bytes = (cw as usize) * 4;
+        let mut out = Vec::with_capacity(row_bytes * (ch as usize));
+
+        for row in 0..(ch as usize) {
+            let src_y = (y0 as usize) + row;
+            let start = src_y * stride + (x0 as usize) * 4;
+            let end = start + row_bytes;
+            if end > self.bgra.len() {
+                return Err("裁切越界".into());
+            }
+            out.extend_from_slice(&self.bgra[start..end]);
+        }
+
+        Ok((out, cw, ch))
+    }
+}
+
 #[cfg(target_os = "windows")]
-pub fn capture_region_bgra8(region: &OcrRegion) -> Result<Vec<u8>, String> {
+pub fn get_virtual_screen_bounds() -> VirtualScreenBounds {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32;
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32;
+        VirtualScreenBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_virtual_screen_bounds() -> VirtualScreenBounds {
+    VirtualScreenBounds {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    }
+}
+
+/// Captures the entire virtual desktop (all monitors) as BGRA8 pixels before showing the overlay.
+#[cfg(target_os = "windows")]
+pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
     use std::mem::size_of;
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
@@ -18,11 +100,9 @@ pub fn capture_region_bgra8(region: &OcrRegion) -> Result<Vec<u8>, String> {
         SRCCOPY,
     };
 
-    let width = region.width as i32;
-    let height = region.height as i32;
-    if width <= 0 || height <= 0 {
-        return Err("截图区域宽高必须大于 0".into());
-    }
+    let bounds = get_virtual_screen_bounds();
+    let width = bounds.width as i32;
+    let height = bounds.height as i32;
 
     unsafe {
         let screen_dc = GetDC(None);
@@ -40,8 +120,8 @@ pub fn capture_region_bgra8(region: &OcrRegion) -> Result<Vec<u8>, String> {
             width,
             height,
             screen_dc,
-            region.x,
-            region.y,
+            bounds.x,
+            bounds.y,
             SRCCOPY,
         );
 
@@ -58,7 +138,7 @@ pub fn capture_region_bgra8(region: &OcrRegion) -> Result<Vec<u8>, String> {
             ..Default::default()
         };
 
-        let mut buffer = vec![0u8; (width * height * 4) as usize];
+        let mut buffer = vec![0u8; (width as usize) * (height as usize) * 4];
         let lines = GetDIBits(
             mem_dc,
             bitmap,
@@ -78,14 +158,51 @@ pub fn capture_region_bgra8(region: &OcrRegion) -> Result<Vec<u8>, String> {
             return Err("截屏读取像素失败".into());
         }
 
-        Ok(buffer)
+        Ok(CapturedScreen {
+            bounds,
+            bgra: buffer,
+        })
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn capture_region_bgra8(_region: &OcrRegion) -> Result<Vec<u8>, String> {
+pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
     Err("屏幕捕获模块仅支持 Windows 平台".into())
 }
+
+/// Waits until modifier keys (Alt/Ctrl/Shift/Win) are released so SendInput(Ctrl+C) never conflicts.
+#[cfg(target_os = "windows")]
+pub fn wait_for_modifiers_release(max_wait_ms: u64) {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+    let modifiers = [
+        VK_MENU.0 as i32,
+        VK_CONTROL.0 as i32,
+        VK_SHIFT.0 as i32,
+        VK_LWIN.0 as i32,
+        VK_RWIN.0 as i32,
+    ];
+
+    while Instant::now() < deadline {
+        let any_down = unsafe {
+            modifiers
+                .iter()
+                .any(|&vk| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0)
+        };
+        if !any_down {
+            return;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn wait_for_modifiers_release(_max_wait_ms: u64) {}
 
 /// Simulates Ctrl+C on Windows to grab the active text selection.
 #[cfg(target_os = "windows")]
@@ -119,3 +236,15 @@ pub fn simulate_copy_shortcut() {
 
 #[cfg(not(target_os = "windows"))]
 pub fn simulate_copy_shortcut() {}
+
+/// Returns the current Windows clipboard sequence number to detect real clipboard updates.
+#[cfg(target_os = "windows")]
+pub fn get_clipboard_sequence_number() -> u32 {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_clipboard_sequence_number() -> u32 {
+    0
+}

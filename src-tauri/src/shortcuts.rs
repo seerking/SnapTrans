@@ -1,0 +1,58 @@
+use tauri::AppHandle;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+use crate::commands;
+use crate::config::ShortcutConfig;
+
+pub fn unregister_all_shortcuts(app: &AppHandle) {
+    let _ = app.global_shortcut().unregister_all();
+}
+
+/// Unregisters existing global shortcuts and registers the new set safely.
+/// All handlers dispatch work asynchronously to avoid deadlocking the Windows WebView2 UI thread.
+pub fn reload_shortcuts(app: &AppHandle, shortcuts: &ShortcutConfig) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    let toggle_key = shortcuts.toggle_window.trim().to_string();
+    let screenshot_key = shortcuts.screenshot.trim().to_string();
+    let selection_key = shortcuts.selection.trim().to_string();
+
+    if !toggle_key.is_empty() {
+        gs.on_shortcut(toggle_key.as_str(), |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    commands::toggle_main_window(&handle);
+                });
+            }
+        })
+        .map_err(|e| format!("注册呼出窗口快捷键「{toggle_key}」失败: {e}"))?;
+    }
+
+    if !screenshot_key.is_empty() {
+        gs.on_shortcut(screenshot_key.as_str(), |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = commands::open_screenshot_overlay_async(handle).await;
+                });
+            }
+        })
+        .map_err(|e| format!("注册截图快捷键「{screenshot_key}」失败: {e}"))?;
+    }
+
+    if !selection_key.is_empty() {
+        gs.on_shortcut(selection_key.as_str(), |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = commands::capture_selection_text(handle).await;
+                });
+            }
+        })
+        .map_err(|e| format!("注册划词快捷键「{selection_key}」失败: {e}"))?;
+    }
+
+    Ok(())
+}

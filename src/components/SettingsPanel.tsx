@@ -1,11 +1,36 @@
 import { useState } from "react";
-import { ArrowLeft, Plus, Save, Trash2 } from "lucide-react";
+import {
+  ArrowLeft,
+  Download,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Save,
+  Trash2,
+} from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 import type { ProviderConfig, ProviderKind } from "../types/translator";
+import { ShortcutRecorder } from "./ShortcutRecorder";
+
+function formatBytes(bytes?: number): string {
+  if (!bytes) return "";
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export function SettingsPanel() {
-  const { config, setActiveView, updateConfig, upsertProvider, removeProvider } =
-    useAppStore();
+  const {
+    config,
+    updateInfo,
+    checkingUpdate,
+    updateProgress,
+    updateError,
+    setActiveView,
+    updateConfig,
+    upsertProvider,
+    removeProvider,
+    checkForUpdates,
+    installUpdate,
+  } = useAppStore();
 
   const [selectedId, setSelectedId] = useState<string>(
     config.providers[0]?.id ?? ""
@@ -59,58 +84,49 @@ export function SettingsPanel() {
           返回翻译窗
         </button>
         <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-          设置 · 翻译引擎与快捷键
+          设置 · 引擎 / 快捷键 / 更新
         </span>
         <div className="w-16" />
       </header>
 
       <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
-        {/* General toggles */}
-        <section className="space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
-          <h2 className="font-semibold text-slate-700 dark:text-slate-200">
-            常规与快捷键
-          </h2>
+        {/* Shortcuts & General */}
+        <section className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
+          <div className="flex items-center justify-between">
+            <h2 className="font-semibold text-slate-700 dark:text-slate-200">
+              全局快捷键（点击后直接按键盘录入）
+            </h2>
+            <span className="text-[10px] text-slate-400">修改后立即生效</span>
+          </div>
 
           <div className="grid grid-cols-3 gap-2">
-            <label className="space-y-1">
-              <span className="text-slate-500">截图 OCR</span>
-              <input
-                value={config.shortcuts.screenshot}
-                onChange={(e) =>
-                  void updateConfig({
-                    shortcuts: { ...config.shortcuts, screenshot: e.target.value },
-                  })
-                }
-                className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-slate-500">划词翻译</span>
-              <input
-                value={config.shortcuts.selection}
-                onChange={(e) =>
-                  void updateConfig({
-                    shortcuts: { ...config.shortcuts, selection: e.target.value },
-                  })
-                }
-                className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-slate-500">呼出窗口</span>
-              <input
-                value={config.shortcuts.toggleWindow}
-                onChange={(e) =>
-                  void updateConfig({
-                    shortcuts: {
-                      ...config.shortcuts,
-                      toggleWindow: e.target.value,
-                    },
-                  })
-                }
-                className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
-              />
-            </label>
+            <ShortcutRecorder
+              label="截图 OCR"
+              value={config.shortcuts.screenshot}
+              onChange={(val) =>
+                updateConfig({
+                  shortcuts: { ...config.shortcuts, screenshot: val },
+                })
+              }
+            />
+            <ShortcutRecorder
+              label="划词翻译"
+              value={config.shortcuts.selection}
+              onChange={(val) =>
+                updateConfig({
+                  shortcuts: { ...config.shortcuts, selection: val },
+                })
+              }
+            />
+            <ShortcutRecorder
+              label="呼出窗口"
+              value={config.shortcuts.toggleWindow}
+              onChange={(val) =>
+                updateConfig({
+                  shortcuts: { ...config.shortcuts, toggleWindow: val },
+                })
+              }
+            />
           </div>
 
           <div className="flex flex-wrap gap-4 pt-1">
@@ -137,6 +153,86 @@ export function SettingsPanel() {
               失焦自动隐藏（未置顶时）
             </label>
           </div>
+        </section>
+
+        {/* Online Updater */}
+        <section className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="font-semibold text-slate-700 dark:text-slate-200">
+                在线更新
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                当前版本：v{updateInfo?.currentVersion ?? "0.2.0"}
+                {updateInfo && !updateInfo.hasUpdate && "（已是最新）"}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={checkingUpdate || !!updateProgress}
+              onClick={() => void checkForUpdates(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {checkingUpdate ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              检查更新
+            </button>
+          </div>
+
+          {updateError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-600 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+              {updateError}
+            </div>
+          )}
+
+          {updateInfo?.hasUpdate && (
+            <div className="space-y-2 rounded-lg border border-sky-200 bg-sky-50/70 p-2.5 dark:border-sky-900/60 dark:bg-sky-950/30">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-sky-700 dark:text-sky-300">
+                  发现新版本 v{updateInfo.latestVersion}{" "}
+                  {updateInfo.assetSize ? `(${formatBytes(updateInfo.assetSize)})` : ""}
+                </span>
+                {updateInfo.downloadUrl && (
+                  <button
+                    type="button"
+                    disabled={!!updateProgress}
+                    onClick={() => void installUpdate()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-sky-500 to-teal-500 px-2.5 py-1 text-xs font-medium text-white shadow-xs transition hover:opacity-95 disabled:opacity-50"
+                  >
+                    {updateProgress ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    {updateProgress
+                      ? updateProgress.status === "installing"
+                        ? "正在启动安装..."
+                        : `下载中 ${updateProgress.percent}%`
+                      : "下载并安装"}
+                  </button>
+                )}
+              </div>
+
+              {updateProgress && (
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-sky-200/70 dark:bg-sky-900/60">
+                  <div
+                    style={{ width: `${updateProgress.percent}%` }}
+                    className="h-full bg-sky-500 transition-all duration-150"
+                  />
+                </div>
+              )}
+
+              {updateInfo.releaseNotes && (
+                <pre className="max-h-24 overflow-y-auto whitespace-pre-wrap font-sans text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                  {updateInfo.releaseNotes}
+                </pre>
+              )}
+            </div>
+          )}
         </section>
 
         {/* Providers */}

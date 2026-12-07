@@ -4,8 +4,12 @@ import {
   type AppConfig,
   type ProviderConfig,
   type TranslateChunkEvent,
+  type UpdateInfo,
+  type UpdateProgressEvent,
 } from "../types/translator";
 import {
+  checkUpdate,
+  downloadAndInstallUpdate,
   loadConfig,
   requestTranslation,
   saveConfig,
@@ -25,6 +29,11 @@ interface AppState {
   errorMessage: string | null;
   activeRequestId: string | null;
 
+  updateInfo: UpdateInfo | null;
+  checkingUpdate: boolean;
+  updateProgress: UpdateProgressEvent | null;
+  updateError: string | null;
+
   init: () => Promise<void>;
   setActiveView: (view: ActiveView) => void;
   togglePinned: () => Promise<void>;
@@ -38,6 +47,10 @@ interface AppState {
   translate: (overrideText?: string) => Promise<void>;
   handleChunkEvent: (event: TranslateChunkEvent) => void;
   clear: () => void;
+
+  checkForUpdates: (silent?: boolean) => Promise<void>;
+  installUpdate: () => Promise<void>;
+  setUpdateProgress: (progress: UpdateProgressEvent | null) => void;
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -51,9 +64,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   errorMessage: null,
   activeRequestId: null,
 
+  updateInfo: null,
+  checkingUpdate: false,
+  updateProgress: null,
+  updateError: null,
+
   init: async () => {
     const config = await loadConfig();
     set({ config, configLoaded: true });
+    void get().checkForUpdates(true);
   },
 
   setActiveView: (view) => set({ activeView: view }),
@@ -91,9 +110,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   updateConfig: async (partial) => {
-    const next = { ...get().config, ...partial };
-    set({ config: next });
-    await saveConfig(next);
+    const prev = get().config;
+    const next = { ...prev, ...partial };
+    try {
+      await saveConfig(next);
+      set({ config: next });
+    } catch (err) {
+      set({ config: prev });
+      throw err;
+    }
   },
 
   upsertProvider: async (provider) => {
@@ -103,8 +128,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       ? prev.map((p) => (p.id === provider.id ? provider : p))
       : [...prev, provider];
     const next = { ...get().config, providers };
-    set({ config: next });
     await saveConfig(next);
+    set({ config: next });
   },
 
   removeProvider: async (providerId) => {
@@ -114,8 +139,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? providers[0]?.id ?? ""
         : get().config.activeProviderId;
     const next = { ...get().config, providers, activeProviderId };
-    set({ config: next });
     await saveConfig(next);
+    set({ config: next });
   },
 
   translate: async (overrideText) => {
@@ -174,4 +199,34 @@ export const useAppStore = create<AppState>((set, get) => ({
       isTranslating: false,
       activeRequestId: null,
     }),
+
+  checkForUpdates: async (silent = false) => {
+    if (get().checkingUpdate) return;
+    set({ checkingUpdate: true, updateError: silent ? get().updateError : null });
+    try {
+      const info = await checkUpdate();
+      set({ updateInfo: info, checkingUpdate: false });
+    } catch (err) {
+      set({
+        checkingUpdate: false,
+        updateError: silent ? null : err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  installUpdate: async () => {
+    const info = get().updateInfo;
+    if (!info?.downloadUrl || !info.assetName) return;
+    set({ updateError: null });
+    try {
+      await downloadAndInstallUpdate(info.downloadUrl, info.assetName);
+    } catch (err) {
+      set({
+        updateProgress: null,
+        updateError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  setUpdateProgress: (progress) => set({ updateProgress: progress }),
 }));

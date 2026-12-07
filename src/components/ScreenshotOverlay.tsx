@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { captureAndOcrRegion } from "../services/tauri";
+import { captureAndOcrRegion, closeScreenshotOverlay } from "../services/tauri";
 
 interface Point {
   x: number;
@@ -9,15 +9,17 @@ interface Point {
 export function ScreenshotOverlay() {
   const [start, setStart] = useState<Point | null>(null);
   const [current, setCurrent] = useState<Point | null>(null);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        window.close();
+        e.preventDefault();
+        void closeScreenshotOverlay();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
   const rect =
@@ -31,38 +33,47 @@ export function ScreenshotOverlay() {
       : null;
 
   const handleMouseUp = async () => {
+    if (busy) return;
     if (!rect || rect.width < 8 || rect.height < 8) {
       setStart(null);
       setCurrent(null);
       return;
     }
 
-    const dpr = window.devicePixelRatio || 1;
-    await captureAndOcrRegion({
-      x: Math.round(rect.x * dpr),
-      y: Math.round(rect.y * dpr),
-      width: Math.round(rect.width * dpr),
-      height: Math.round(rect.height * dpr),
-    });
+    setBusy(true);
+    try {
+      const dpr = window.devicePixelRatio || 1;
+      await captureAndOcrRegion({
+        x: Math.round(rect.x * dpr),
+        y: Math.round(rect.y * dpr),
+        width: Math.round(rect.width * dpr),
+        height: Math.round(rect.height * dpr),
+      });
+    } catch {
+      await closeScreenshotOverlay();
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <div
       onMouseDown={(e) => {
+        if (busy) return;
         if (e.button === 2) {
-          window.close();
+          void closeScreenshotOverlay();
           return;
         }
         setStart({ x: e.clientX, y: e.clientY });
         setCurrent({ x: e.clientX, y: e.clientY });
       }}
       onMouseMove={(e) => {
-        if (start) setCurrent({ x: e.clientX, y: e.clientY });
+        if (start && !busy) setCurrent({ x: e.clientX, y: e.clientY });
       }}
       onMouseUp={() => void handleMouseUp()}
       onContextMenu={(e) => {
         e.preventDefault();
-        window.close();
+        void closeScreenshotOverlay();
       }}
       className="relative h-screen w-screen cursor-crosshair bg-slate-950/35 select-none"
     >

@@ -5,6 +5,8 @@ import {
   type AppConfig,
   type OcrRegion,
   type TranslateChunkEvent,
+  type UpdateInfo,
+  type UpdateProgressEvent,
 } from "../types/translator";
 
 export function isTauriRuntime(): boolean {
@@ -33,6 +35,16 @@ export async function saveConfig(config: AppConfig): Promise<void> {
   await invoke("save_config", { config });
 }
 
+export async function suspendShortcuts(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("suspend_shortcuts");
+}
+
+export async function resumeShortcuts(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("resume_shortcuts");
+}
+
 export async function setAlwaysOnTop(pinned: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("set_window_pinned", { pinned });
@@ -46,6 +58,14 @@ export async function hideCurrentWindow(): Promise<void> {
 export async function startScreenshotCapture(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("open_screenshot_overlay");
+}
+
+export async function closeScreenshotOverlay(): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.close();
+    return;
+  }
+  await invoke("close_screenshot_overlay");
 }
 
 export async function captureAndOcrRegion(region: OcrRegion): Promise<string> {
@@ -62,6 +82,27 @@ export async function triggerSelectionCapture(): Promise<string> {
   return invoke<string>("capture_selection_text");
 }
 
+export async function checkUpdate(): Promise<UpdateInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      hasUpdate: false,
+      currentVersion: "0.2.0",
+      latestVersion: "0.2.0",
+      releaseNotes: "当前为浏览器预览模式",
+      releaseUrl: "https://github.com/seerking/SnapTrans/releases",
+    };
+  }
+  return invoke<UpdateInfo>("check_update");
+}
+
+export async function downloadAndInstallUpdate(
+  downloadUrl: string,
+  assetName: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("download_and_install_update", { downloadUrl, assetName });
+}
+
 export async function requestTranslation(params: {
   requestId: string;
   text: string;
@@ -70,7 +111,6 @@ export async function requestTranslation(params: {
   providerId: string;
 }): Promise<void> {
   if (!isTauriRuntime()) {
-    // Browser preview fallback: simulate streaming translation
     const demoText = `【预览模式译文 → ${params.targetLang}】\n${params.text}`;
     let i = 0;
     const timer = window.setInterval(() => {
@@ -118,6 +158,17 @@ export async function subscribeIncomingText(
     return () => {};
   }
   return listen<string>("snaptrans:incoming-text", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function subscribeUpdateProgress(
+  handler: (event: UpdateProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<UpdateProgressEvent>("update:progress", (event) => {
     handler(event.payload);
   });
 }

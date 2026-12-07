@@ -42,6 +42,24 @@ export interface OcrRegion {
   height: number;
 }
 
+export interface UpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  downloadUrl?: string;
+  assetName?: string;
+  assetSize?: number;
+}
+
+export interface UpdateProgressEvent {
+  downloaded: number;
+  total: number;
+  percent: number;
+  status: "downloading" | "installing" | string;
+}
+
 export const LANGUAGES = [
   { code: "auto", label: "自动检测" },
   { code: "zh-CN", label: "简体中文" },

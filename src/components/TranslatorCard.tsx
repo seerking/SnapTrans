@@ -27,6 +27,7 @@ export function TranslatorCard() {
     translatedText,
     isTranslating,
     errorMessage,
+    updateInfo,
     togglePinned,
     setActiveView,
     setSourceText,
@@ -97,10 +98,17 @@ export function TranslatorCard() {
           <button
             type="button"
             onClick={() => setActiveView("settings")}
-            title="引擎与快捷键设置"
-            className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            title={
+              updateInfo?.hasUpdate
+                ? `发现新版本 v${updateInfo.latestVersion}，点击查看`
+                : "引擎与快捷键设置"
+            }
+            className="relative rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           >
             <Settings className="h-4 w-4" />
+            {updateInfo?.hasUpdate && (
+              <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-sky-500 ring-2 ring-white dark:ring-slate-900" />
+            )}
           </button>
 
           <button

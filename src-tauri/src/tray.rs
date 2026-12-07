@@ -4,12 +4,12 @@ use tauri::{
     AppHandle,
 };
 
-use crate::commands::{open_screenshot_overlay_inner, toggle_main_window};
+use crate::commands::{open_screenshot_overlay_async, toggle_main_window};
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "显示 / 隐藏悬浮窗", true, None::<&str>)?;
     let screenshot_item =
-        MenuItem::with_id(app, "screenshot", "截图 OCR 翻译 (Alt+Q)", true, None::<&str>)?;
+        MenuItem::with_id(app, "screenshot", "截图 OCR 翻译", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 SnapTrans", true, None::<&str>)?;
 
     let menu = Menu::with_items(app, &[&show_item, &screenshot_item, &quit_item])?;
@@ -20,7 +20,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => toggle_main_window(app),
             "screenshot" => {
-                let _ = open_screenshot_overlay_inner(app);
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = open_screenshot_overlay_async(handle).await;
+                });
             }
             "quit" => app.exit(0),
             _ => {}
