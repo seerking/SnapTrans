@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
-    WebviewWindowBuilder,
+    ipc::Response, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
@@ -19,15 +19,14 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub pinned: Mutex<bool>,
     pub captured_screen: Mutex<Option<CapturedScreen>>,
-    pub captured_bmp_url: Mutex<Option<String>>,
+    pub captured_bmp: Mutex<Option<Vec<u8>>>,
     pub suppress_clipboard_watch: AtomicBool,
     pub last_shown_ms: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ScreenshotBackgroundPayload {
-    pub data_url: String,
+pub struct OverlayActivatePayload {
     pub physical_width: u32,
     pub physical_height: u32,
 }
@@ -60,25 +59,52 @@ pub fn toggle_main_window(app: &AppHandle) {
     }
 }
 
+fn ensure_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window("overlay") {
+        return Ok(existing);
+    }
+
+    WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
+        .title("SnapTrans Screenshot")
+        .decorations(false)
+        .transparent(false)
+        .always_on_top(true)
+        .resizable(false)
+        .skip_taskbar(true)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("无法初始化截图遮罩窗: {e}"))
+}
+
+/// Pre-warms the hidden overlay WebView2 window shortly after startup so screenshots open instantaneously.
+pub fn prewarm_overlay_window(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let _ = ensure_overlay_window(&app);
+    });
+}
+
+/// Hides the pre-warmed overlay window and releases cached screenshot memory immediately.
 pub fn close_overlay_window(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.close();
+        let _ = overlay.hide();
+        let _ = overlay.emit("overlay:clear", ());
     }
     if let Some(state) = app.try_state::<AppState>() {
         if let Ok(mut guard) = state.captured_screen.lock() {
             *guard = None;
-        }
-        if let Ok(mut guard) = state.captured_bmp_url.lock() {
+        };
+        if let Ok(mut guard) = state.captured_bmp.lock() {
             *guard = None;
-        }
+        };
     }
 }
 
-/// Captures the full virtual desktop as a frozen frame first, then opens a dedicated
-/// `overlay.html` non-transparent borderless window covering the exact virtual desktop.
+/// Captures the full virtual desktop as raw binary BMP, then shows the pre-warmed overlay window.
 pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window("overlay") {
-        let _ = existing.set_focus();
+    let overlay = ensure_overlay_window(&app)?;
+    if overlay.is_visible().unwrap_or(false) {
+        let _ = overlay.set_focus();
         return Ok(());
     }
 
@@ -90,13 +116,13 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.hide();
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let (captured, bmp_url) = tokio::task::spawn_blocking(|| {
+    let (captured, bmp_bytes) = tokio::task::spawn_blocking(|| {
         let screen = capture::capture_virtual_screen()?;
-        let data_url = screen.to_bmp_data_url();
-        Ok::<_, String>((screen, data_url))
+        let bmp = screen.to_bmp_bytes();
+        Ok::<_, String>((screen, bmp))
     })
     .await
     .map_err(|e| format!("截屏任务异常: {e}"))??;
@@ -107,54 +133,36 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
         if let Ok(mut guard) = state.captured_screen.lock() {
             *guard = Some(captured);
         };
-        if let Ok(mut guard) = state.captured_bmp_url.lock() {
-            *guard = Some(bmp_url);
+        if let Ok(mut guard) = state.captured_bmp.lock() {
+            *guard = Some(bmp_bytes);
         };
     }
 
-    let overlay = WebviewWindowBuilder::new(&app, "overlay", WebviewUrl::App("overlay.html".into()))
-        .title("SnapTrans Screenshot")
-        .decorations(false)
-        .transparent(false)
-        .always_on_top(true)
-        .resizable(false)
-        .skip_taskbar(true)
-        .visible(false)
-        .build()
-        .map_err(|e| format!("无法打开截图遮罩窗: {e}"))?;
-
     let _ = overlay.set_position(PhysicalPosition::new(bounds.x, bounds.y));
     let _ = overlay.set_size(PhysicalSize::new(bounds.width, bounds.height));
+    let _ = overlay.emit(
+        "overlay:activate",
+        OverlayActivatePayload {
+            physical_width: bounds.width,
+            physical_height: bounds.height,
+        },
+    );
     let _ = overlay.show();
     let _ = overlay.set_focus();
 
     Ok(())
 }
 
+/// Zero-base64, zero-JSON binary IPC endpoint returning raw BMP bytes to the overlay window.
 #[tauri::command]
-pub fn get_screenshot_background(
-    state: State<'_, AppState>,
-) -> Result<ScreenshotBackgroundPayload, String> {
-    let bounds = state
-        .captured_screen
-        .lock()
-        .map_err(|e| format!("读取截屏尺寸失败: {e}"))?
-        .as_ref()
-        .map(|s| s.bounds)
-        .ok_or_else(|| "截屏缓存为空".to_string())?;
-
-    let data_url = state
-        .captured_bmp_url
+pub fn get_screenshot_bmp(state: State<'_, AppState>) -> Result<Response, String> {
+    let bytes = state
+        .captured_bmp
         .lock()
         .map_err(|e| format!("读取截屏图像失败: {e}"))?
-        .clone()
+        .take()
         .ok_or_else(|| "截屏图像缓存为空".to_string())?;
-
-    Ok(ScreenshotBackgroundPayload {
-        data_url,
-        physical_width: bounds.width,
-        physical_height: bounds.height,
-    })
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -252,14 +260,15 @@ pub async fn open_screenshot_overlay(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn capture_and_ocr(app: AppHandle, region: OcrRegion) -> Result<String, String> {
     if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.close();
+        let _ = overlay.hide();
+        let _ = overlay.emit("overlay:clear", ());
     }
 
     let captured = {
         let state = app.state::<AppState>();
-        if let Ok(mut bmp_guard) = state.captured_bmp_url.lock() {
+        if let Ok(mut bmp_guard) = state.captured_bmp.lock() {
             *bmp_guard = None;
-        }
+        };
         let mut guard = state
             .captured_screen
             .lock()
@@ -314,7 +323,6 @@ pub async fn capture_selection_text_inner(
 
     let result = async {
         if from_mouse_hook {
-            // Brief settle for target app to finalize selection before Ctrl+C
             tokio::time::sleep(Duration::from_millis(35)).await;
         } else {
             let _ = tokio::task::spawn_blocking(|| capture::wait_for_modifiers_release(200)).await;
@@ -325,7 +333,6 @@ pub async fn capture_selection_text_inner(
 
         let _ = tokio::task::spawn_blocking(capture::simulate_copy_shortcut).await;
 
-        // Fast polling (15ms steps, max 240ms)
         let mut changed = false;
         for _ in 0..16 {
             tokio::time::sleep(Duration::from_millis(15)).await;

@@ -72,7 +72,7 @@ pub fn run() {
                 config: Mutex::new(loaded),
                 pinned: Mutex::new(false),
                 captured_screen: Mutex::new(None),
-                captured_bmp_url: Mutex::new(None),
+                captured_bmp: Mutex::new(None),
                 suppress_clipboard_watch: AtomicBool::new(false),
                 last_shown_ms: AtomicU64::new(0),
             });
@@ -82,6 +82,7 @@ pub fn run() {
             let _ = shortcuts::reload_shortcuts(app.handle(), &initial_shortcuts);
             spawn_clipboard_watcher(app.handle().clone());
             mouse_hook::start_mouse_selection_hook(app.handle().clone());
+            commands::prewarm_overlay_window(app.handle().clone());
 
             // Auto-hide main window on blur when not pinned, with 350ms grace period after show()
             if let Some(main_win) = app.get_webview_window("main") {
@@ -119,7 +120,7 @@ pub fn run() {
             commands::hide_main_window,
             commands::open_screenshot_overlay,
             commands::close_screenshot_overlay,
-            commands::get_screenshot_background,
+            commands::get_screenshot_bmp,
             commands::capture_and_ocr,
             commands::capture_selection_text,
             commands::translate_text_stream,

@@ -4,7 +4,6 @@ import {
   DEFAULT_CONFIG,
   type AppConfig,
   type OcrRegion,
-  type ScreenshotBackgroundPayload,
   type TranslateChunkEvent,
   type UpdateInfo,
   type UpdateProgressEvent,
@@ -69,15 +68,30 @@ export async function closeScreenshotOverlay(): Promise<void> {
   await invoke("close_screenshot_overlay");
 }
 
-export async function getScreenshotBackground(): Promise<ScreenshotBackgroundPayload> {
+export async function fetchScreenshotBmpBlobUrl(): Promise<string> {
   if (!isTauriRuntime()) {
-    return {
-      dataUrl: "",
-      physicalWidth: window.innerWidth,
-      physicalHeight: window.innerHeight,
-    };
+    return "";
   }
-  return invoke<ScreenshotBackgroundPayload>("get_screenshot_background");
+  const buffer = await invoke<ArrayBuffer>("get_screenshot_bmp");
+  const blob = new Blob([buffer], { type: "image/bmp" });
+  return URL.createObjectURL(blob);
+}
+
+export async function subscribeOverlayActivate(
+  handler: (payload: { physicalWidth: number; physicalHeight: number }) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<{ physicalWidth: number; physicalHeight: number }>(
+    "overlay:activate",
+    (event) => handler(event.payload)
+  );
+}
+
+export async function subscribeOverlayClear(
+  handler: () => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("overlay:clear", () => handler());
 }
 
 export async function captureAndOcrRegion(region: OcrRegion): Promise<string> {

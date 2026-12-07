@@ -1,4 +1,3 @@
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -59,8 +58,8 @@ impl CapturedScreen {
         Ok((out, cw, ch))
     }
 
-    /// Encodes the captured BGRA8 buffer as a 32-bit top-down BMP data URL (zero compression latency).
-    pub fn to_bmp_data_url(&self) -> String {
+    /// Encodes the captured BGRA8 buffer as raw 32-bit top-down BMP bytes (zero compression, zero base64).
+    pub fn to_bmp_bytes(&self) -> Vec<u8> {
         let w = self.bounds.width;
         let h = self.bounds.height;
         let pixel_bytes = self.bgra.len() as u32;
@@ -87,7 +86,7 @@ impl CapturedScreen {
         bmp.extend_from_slice(&0u32.to_le_bytes());
 
         bmp.extend_from_slice(&self.bgra);
-        format!("data:image/bmp;base64,{}", BASE64.encode(&bmp))
+        bmp
     }
 }
 

@@ -1,28 +1,65 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   captureAndOcrRegion,
   closeScreenshotOverlay,
-  getScreenshotBackground,
+  fetchScreenshotBmpBlobUrl,
+  subscribeOverlayActivate,
+  subscribeOverlayClear,
 } from "../services/tauri";
-import type { ScreenshotBackgroundPayload } from "../types/translator";
 
 interface Point {
   x: number;
   y: number;
 }
 
+interface PhysicalDims {
+  physicalWidth: number;
+  physicalHeight: number;
+}
+
 export function ScreenshotOverlay() {
-  const [bg, setBg] = useState<ScreenshotBackgroundPayload | null>(null);
+  const [blobUrl, setBlobUrl] = useState<string>("");
+  const [dims, setDims] = useState<PhysicalDims | null>(null);
   const [start, setStart] = useState<Point | null>(null);
   const [current, setCurrent] = useState<Point | null>(null);
   const [busy, setBusy] = useState(false);
+  const blobUrlRef = useRef<string>("");
+
+  const replaceBlobUrl = (next: string) => {
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+    }
+    blobUrlRef.current = next;
+    setBlobUrl(next);
+  };
 
   useEffect(() => {
-    void getScreenshotBackground()
-      .then((payload) => setBg(payload))
-      .catch(() => {
-        void closeScreenshotOverlay();
-      });
+    let unlistenActivate: (() => void) | undefined;
+    let unlistenClear: (() => void) | undefined;
+
+    void subscribeOverlayActivate(async (payload) => {
+      setStart(null);
+      setCurrent(null);
+      setBusy(false);
+      setDims(payload);
+      try {
+        const url = await fetchScreenshotBmpBlobUrl();
+        replaceBlobUrl(url);
+      } catch {
+        await closeScreenshotOverlay();
+      }
+    }).then((fn) => {
+      unlistenActivate = fn;
+    });
+
+    void subscribeOverlayClear(() => {
+      setStart(null);
+      setCurrent(null);
+      setBusy(false);
+      replaceBlobUrl("");
+    }).then((fn) => {
+      unlistenClear = fn;
+    });
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -31,7 +68,15 @@ export function ScreenshotOverlay() {
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+
+    return () => {
+      unlistenActivate?.();
+      unlistenClear?.();
+      window.removeEventListener("keydown", onKeyDown, true);
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+      }
+    };
   }, []);
 
   const rect =
@@ -54,9 +99,12 @@ export function ScreenshotOverlay() {
 
     setBusy(true);
     try {
-      // Scale proportionally to exact physical screen pixels (immune to mixed multi-monitor DPI)
-      const scaleX = bg ? bg.physicalWidth / Math.max(window.innerWidth, 1) : window.devicePixelRatio || 1;
-      const scaleY = bg ? bg.physicalHeight / Math.max(window.innerHeight, 1) : window.devicePixelRatio || 1;
+      const scaleX = dims
+        ? dims.physicalWidth / Math.max(window.innerWidth, 1)
+        : window.devicePixelRatio || 1;
+      const scaleY = dims
+        ? dims.physicalHeight / Math.max(window.innerHeight, 1)
+        : window.devicePixelRatio || 1;
 
       await captureAndOcrRegion({
         x: Math.round(rect.x * scaleX),
@@ -92,22 +140,19 @@ export function ScreenshotOverlay() {
       }}
       className="relative h-screen w-screen cursor-crosshair overflow-hidden bg-slate-950 select-none"
     >
-      {/* Frozen desktop frame */}
-      {bg && (
+      {blobUrl && (
         <img
-          src={bg.dataUrl}
+          src={blobUrl}
           alt=""
           draggable={false}
           className="pointer-events-none fixed inset-0 h-full w-full object-fill"
         />
       )}
 
-      {/* Subtle dim backdrop when not dragging */}
       {!rect && (
         <div className="pointer-events-none fixed inset-0 bg-slate-950/30" />
       )}
 
-      {/* Top instruction & explicit exit button */}
       <div
         onMouseDown={(e) => e.stopPropagation()}
         onMouseUp={(e) => e.stopPropagation()}
@@ -123,7 +168,6 @@ export function ScreenshotOverlay() {
         </button>
       </div>
 
-      {/* Selection cutout */}
       {rect && (
         <div
           style={{

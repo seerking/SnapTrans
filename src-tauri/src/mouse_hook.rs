@@ -92,10 +92,12 @@ pub fn start_mouse_selection_hook(app: AppHandle) {
                 continue;
             }
 
-            // Never trigger when dragging inside SnapTrans main or overlay window
-            if app_for_task.get_webview_window("overlay").is_some()
-                || capture::is_foreground_our_process()
-            {
+            // Never trigger when screenshot overlay is active or inside SnapTrans's own windows
+            let overlay_visible = app_for_task
+                .get_webview_window("overlay")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if overlay_visible || capture::is_foreground_our_process() {
                 continue;
             }
 

@@ -174,7 +174,7 @@ export function SettingsPanel() {
                 在线更新
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                当前版本：v{updateInfo?.currentVersion ?? "0.2.1"}
+                当前版本：v{updateInfo?.currentVersion ?? "0.2.2"}
                 {updateInfo && !updateInfo.hasUpdate && "（已是最新）"}
               </p>
             </div>
