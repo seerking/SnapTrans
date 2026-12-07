@@ -1,4 +1,4 @@
-export type ProviderKind = "openai_compatible" | "deepl";
+export type ProviderKind = "openai_compatible" | "deepl" | "local_hunyuan";
 
 export interface ProviderConfig {
   id: string;
@@ -67,6 +67,23 @@ export interface UpdateProgressEvent {
   status: "downloading" | "installing" | string;
 }
 
+export interface LocalLlmStatus {
+  runtimeInstalled: boolean;
+  modelInstalled: boolean;
+  modelSizeBytes: number;
+  serverRunning: boolean;
+  serverPort?: number;
+  modelName: string;
+}
+
+export interface LocalLlmProgressEvent {
+  stage: "runtime" | "extracting" | "model" | "done" | string;
+  downloaded: number;
+  total: number;
+  percent: number;
+  message: string;
+}
+
 export const LANGUAGES = [
   { code: "auto", label: "自动检测" },
   { code: "zh-CN", label: "简体中文" },
@@ -80,7 +97,7 @@ export const LANGUAGES = [
 ] as const;
 
 export const DEFAULT_CONFIG: AppConfig = {
-  activeProviderId: "openai-default",
+  activeProviderId: "hunyuan-local",
   sourceLang: "auto",
   targetLang: "zh-CN",
   mouseSelectionTranslate: true,
@@ -93,6 +110,15 @@ export const DEFAULT_CONFIG: AppConfig = {
     toggleWindow: "Alt+Space",
   },
   providers: [
+    {
+      id: "hunyuan-local",
+      name: "混元离线 HY-MT1.5-1.8B",
+      kind: "local_hunyuan",
+      enabled: true,
+      baseUrl: "local://hunyuan",
+      apiKey: "",
+      model: "HY-MT1.5-1.8B-Q4_K_M",
+    },
     {
       id: "openai-default",
       name: "OpenAI / 兼容大模型",

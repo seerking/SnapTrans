@@ -7,11 +7,12 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     OpenaiCompatible,
     Deepl,
+    LocalHunyuan,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,10 +51,23 @@ pub struct AppConfig {
     pub providers: Vec<ProviderConfig>,
 }
 
+pub fn default_hunyuan_provider() -> ProviderConfig {
+    ProviderConfig {
+        id: "hunyuan-local".into(),
+        name: "混元离线 HY-MT1.5-1.8B".into(),
+        kind: ProviderKind::LocalHunyuan,
+        enabled: true,
+        base_url: "local://hunyuan".into(),
+        api_key: String::new(),
+        model: "HY-MT1.5-1.8B-Q4_K_M".into(),
+        system_prompt: None,
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            active_provider_id: "openai-default".into(),
+            active_provider_id: "hunyuan-local".into(),
             source_lang: "auto".into(),
             target_lang: "zh-CN".into(),
             mouse_selection_translate: true,
@@ -66,6 +80,7 @@ impl Default for AppConfig {
                 toggle_window: "Alt+Space".into(),
             },
             providers: vec![
+                default_hunyuan_provider(),
                 ProviderConfig {
                     id: "openai-default".into(),
                     name: "OpenAI / 兼容大模型".into(),
@@ -121,10 +136,17 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
     if !path.exists() {
         return AppConfig::default();
     }
-    fs::read_to_string(path)
+    let mut cfg = fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    // Auto-migrate existing users' config.json to include built-in local Hunyuan provider
+    if !cfg.providers.iter().any(|p| p.kind == ProviderKind::LocalHunyuan) {
+        cfg.providers.insert(0, default_hunyuan_provider());
+    }
+
+    cfg
 }
 
 pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {

@@ -10,6 +10,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::capture::{self, CapturedScreen, OcrRegion};
 use crate::config::{self, AppConfig};
+use crate::local_llm::{LocalLlmManager, LocalLlmStatus};
 use crate::ocr;
 use crate::providers;
 use crate::shortcuts;
@@ -22,6 +23,7 @@ pub struct AppState {
     pub captured_bmp: Mutex<Option<Vec<u8>>>,
     pub suppress_clipboard_watch: AtomicBool,
     pub last_shown_ms: AtomicU64,
+    pub local_llm: LocalLlmManager,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -424,4 +426,47 @@ pub async fn download_and_install_update(
     asset_name: String,
 ) -> Result<(), String> {
     updater::download_and_install(app, download_url, asset_name).await
+}
+
+#[tauri::command]
+pub fn get_local_llm_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LocalLlmStatus, String> {
+    state.local_llm.status(&app)
+}
+
+#[tauri::command]
+pub async fn install_local_hunyuan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mirror: String,
+) -> Result<LocalLlmStatus, String> {
+    state.local_llm.install_hunyuan(&app, &mirror).await
+}
+
+#[tauri::command]
+pub async fn start_local_hunyuan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LocalLlmStatus, String> {
+    let _ = state.local_llm.ensure_running(&app).await?;
+    state.local_llm.status(&app)
+}
+
+#[tauri::command]
+pub fn stop_local_hunyuan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LocalLlmStatus, String> {
+    state.local_llm.stop();
+    state.local_llm.status(&app)
+}
+
+#[tauri::command]
+pub fn delete_local_hunyuan_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LocalLlmStatus, String> {
+    state.local_llm.delete_model(&app)
 }

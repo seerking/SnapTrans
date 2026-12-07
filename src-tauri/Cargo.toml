@@ -1,6 +1,6 @@
 [package]
 name = "snaptrans"
-version = "0.2.2"
+version = "0.3.0"
 description = "SnapTrans (秒译) - Lightweight Windows screenshot OCR & LLM desktop translator"
 authors = ["seerking"]
 edition = "2021"
@@ -22,6 +22,7 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
 thiserror = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [

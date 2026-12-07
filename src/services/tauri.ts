@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   DEFAULT_CONFIG,
   type AppConfig,
+  type LocalLlmProgressEvent,
+  type LocalLlmStatus,
   type OcrRegion,
   type TranslateChunkEvent,
   type UpdateInfo,
@@ -206,6 +208,58 @@ export async function subscribeSystemError(
     return () => {};
   }
   return listen<string>("snaptrans:error", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function getLocalLlmStatus(): Promise<LocalLlmStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      runtimeInstalled: false,
+      modelInstalled: false,
+      modelSizeBytes: 0,
+      serverRunning: false,
+      modelName: "HY-MT1.5-1.8B-Q4_K_M.gguf",
+    };
+  }
+  return invoke<LocalLlmStatus>("get_local_llm_status");
+}
+
+export async function installLocalHunyuan(
+  mirror: "hf_mirror" | "huggingface"
+): Promise<LocalLlmStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持下载离线模型");
+  }
+  return invoke<LocalLlmStatus>("install_local_hunyuan", { mirror });
+}
+
+export async function startLocalHunyuan(): Promise<LocalLlmStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持启动离线模型");
+  }
+  return invoke<LocalLlmStatus>("start_local_hunyuan");
+}
+
+export async function stopLocalHunyuan(): Promise<LocalLlmStatus> {
+  if (!isTauriRuntime()) {
+    return getLocalLlmStatus();
+  }
+  return invoke<LocalLlmStatus>("stop_local_hunyuan");
+}
+
+export async function deleteLocalHunyuanModel(): Promise<LocalLlmStatus> {
+  if (!isTauriRuntime()) {
+    return getLocalLlmStatus();
+  }
+  return invoke<LocalLlmStatus>("delete_local_hunyuan_model");
+}
+
+export async function subscribeLocalLlmProgress(
+  handler: (event: LocalLlmProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<LocalLlmProgressEvent>("local_llm:progress", (event) => {
     handler(event.payload);
   });
 }

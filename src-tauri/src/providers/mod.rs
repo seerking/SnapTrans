@@ -1,9 +1,10 @@
+use crate::commands::AppState;
 use crate::config::{ProviderConfig, ProviderKind};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +40,34 @@ struct DeepLTranslation {
     text: String,
 }
 
+fn target_lang_zh_name(code: &str) -> &'static str {
+    match code {
+        "zh-CN" => "简体中文",
+        "zh-TW" => "繁体中文",
+        "en" => "英语",
+        "ja" => "日语",
+        "ko" => "韩语",
+        "fr" => "法语",
+        "de" => "德语",
+        "es" => "西班牙语",
+        _ => "简体中文",
+    }
+}
+
+fn target_lang_en_name(code: &str) -> &'static str {
+    match code {
+        "zh-CN" => "Simplified Chinese",
+        "zh-TW" => "Traditional Chinese",
+        "en" => "English",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        _ => "English",
+    }
+}
+
 pub async fn translate_stream(
     app: AppHandle,
     provider: ProviderConfig,
@@ -55,6 +84,9 @@ pub async fn translate_stream(
         ProviderKind::Deepl => {
             translate_deepl(&app, &provider, &request_id, &text, &source_lang, &target_lang).await
         }
+        ProviderKind::LocalHunyuan => {
+            translate_local_hunyuan(&app, &request_id, &text, &source_lang, &target_lang).await
+        }
     };
 
     if let Err(err) = result {
@@ -70,57 +102,11 @@ pub async fn translate_stream(
     }
 }
 
-async fn translate_openai_stream(
+async fn consume_openai_sse(
     app: &AppHandle,
-    provider: &ProviderConfig,
     request_id: &str,
-    text: &str,
-    source_lang: &str,
-    target_lang: &str,
+    response: reqwest::Response,
 ) -> Result<(), String> {
-    if provider.api_key.trim().is_empty() {
-        return Err(format!("请先在设置中填写「{}」的 API Key", provider.name));
-    }
-
-    let endpoint = format!(
-        "{}/chat/completions",
-        provider.base_url.trim_end_matches('/')
-    );
-
-    let system_prompt = provider.system_prompt.clone().unwrap_or_else(|| {
-        "You are SnapTrans, a precise and natural translator. Output only the translated text."
-            .into()
-    });
-
-    let user_prompt = if source_lang == "auto" {
-        format!("Translate the following text into {target_lang}:\n\n{text}")
-    } else {
-        format!("Translate the following text from {source_lang} into {target_lang}:\n\n{text}")
-    };
-
-    let client = Client::new();
-    let response = client
-        .post(&endpoint)
-        .bearer_auth(provider.api_key.trim())
-        .json(&json!({
-            "model": provider.model,
-            "stream": true,
-            "temperature": 0.2,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ]
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("接口返回错误 ({status}): {body}"));
-    }
-
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
 
@@ -184,6 +170,116 @@ async fn translate_openai_stream(
     Ok(())
 }
 
+/// Dedicated HY-MT1.5-1.8B offline translation using the official prompt template (no system prompt).
+async fn translate_local_hunyuan(
+    app: &AppHandle,
+    request_id: &str,
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let port = state.local_llm.ensure_running(app).await?;
+    let endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
+
+    let involves_zh = source_lang.starts_with("zh")
+        || target_lang.starts_with("zh")
+        || source_lang == "auto";
+
+    let user_prompt = if involves_zh {
+        format!(
+            "将以下文本翻译为{}，注意只需要输出翻译后的结果，不要额外解释：\n\n{}",
+            target_lang_zh_name(target_lang),
+            text
+        )
+    } else {
+        format!(
+            "Translate the following segment into {}, without additional explanation.\n\n{}",
+            target_lang_en_name(target_lang),
+            text
+        )
+    };
+
+    let client = Client::new();
+    let response = client
+        .post(&endpoint)
+        .json(&json!({
+            "model": "HY-MT1.5-1.8B",
+            "stream": true,
+            "temperature": 0.7,
+            "top_p": 0.6,
+            "repeat_penalty": 1.05,
+            "messages": [
+                { "role": "user", "content": user_prompt }
+            ]
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("本地混元服务请求失败: {e}"))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("本地混元服务返回错误 ({status}): {body}"));
+    }
+
+    consume_openai_sse(app, request_id, response).await
+}
+
+async fn translate_openai_stream(
+    app: &AppHandle,
+    provider: &ProviderConfig,
+    request_id: &str,
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<(), String> {
+    if provider.api_key.trim().is_empty() {
+        return Err(format!("请先在设置中填写「{}」的 API Key", provider.name));
+    }
+
+    let endpoint = format!(
+        "{}/chat/completions",
+        provider.base_url.trim_end_matches('/')
+    );
+
+    let system_prompt = provider.system_prompt.clone().unwrap_or_else(|| {
+        "You are SnapTrans, a precise and natural translator. Output only the translated text."
+            .into()
+    });
+
+    let user_prompt = if source_lang == "auto" {
+        format!("Translate the following text into {target_lang}:\n\n{text}")
+    } else {
+        format!("Translate the following text from {source_lang} into {target_lang}:\n\n{text}")
+    };
+
+    let client = Client::new();
+    let response = client
+        .post(&endpoint)
+        .bearer_auth(provider.api_key.trim())
+        .json(&json!({
+            "model": provider.model,
+            "stream": true,
+            "temperature": 0.2,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt }
+            ]
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {e}"))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("接口返回错误 ({status}): {body}"));
+    }
+
+    consume_openai_sse(app, request_id, response).await
+}
+
 async fn translate_deepl(
     app: &AppHandle,
     provider: &ProviderConfig,
@@ -206,7 +302,8 @@ async fn translate_deepl(
         "target_lang": mapped_target.to_uppercase(),
     });
     if source_lang != "auto" {
-        payload["source_lang"] = json!(source_lang.split('-').next().unwrap_or(source_lang).to_uppercase());
+        payload["source_lang"] =
+            json!(source_lang.split('-').next().unwrap_or(source_lang).to_uppercase());
     }
 
     let client = Client::new();

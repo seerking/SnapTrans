@@ -11,6 +11,7 @@ import {
 import { useAppStore } from "../store/useAppStore";
 import type { ProviderConfig, ProviderKind } from "../types/translator";
 import { ShortcutRecorder } from "./ShortcutRecorder";
+import { LocalHunyuanCard } from "./LocalHunyuanCard";
 
 function formatBytes(bytes?: number): string {
   if (!bytes) return "";
@@ -32,10 +33,14 @@ export function SettingsPanel() {
     installUpdate,
   } = useAppStore();
 
-  const [selectedId, setSelectedId] = useState<string>(
-    config.providers[0]?.id ?? ""
+  const editableProviders = config.providers.filter(
+    (p) => p.kind !== "local_hunyuan"
   );
-  const current = config.providers.find((p) => p.id === selectedId);
+
+  const [selectedId, setSelectedId] = useState<string>(
+    editableProviders[0]?.id ?? ""
+  );
+  const current = editableProviders.find((p) => p.id === selectedId);
 
   const [draft, setDraft] = useState<ProviderConfig | null>(current ?? null);
   const [savedTip, setSavedTip] = useState(false);
@@ -90,6 +95,9 @@ export function SettingsPanel() {
       </header>
 
       <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
+        {/* Local Offline Hunyuan Model */}
+        <LocalHunyuanCard />
+
         {/* Shortcuts & General */}
         <section className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
           <div className="flex items-center justify-between">
@@ -174,7 +182,7 @@ export function SettingsPanel() {
                 在线更新
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                当前版本：v{updateInfo?.currentVersion ?? "0.2.2"}
+                当前版本：v{updateInfo?.currentVersion ?? "0.3.0"}
                 {updateInfo && !updateInfo.hasUpdate && "（已是最新）"}
               </p>
             </div>
@@ -246,11 +254,11 @@ export function SettingsPanel() {
           )}
         </section>
 
-        {/* Providers */}
+        {/* Cloud / Custom Providers */}
         <section className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
           <div className="flex items-center justify-between">
             <h2 className="font-semibold text-slate-700 dark:text-slate-200">
-              翻译引擎 / 大模型 Provider
+              云端 / 自定义大模型 API
             </h2>
             <button
               type="button"
@@ -263,7 +271,7 @@ export function SettingsPanel() {
           </div>
 
           <div className="flex flex-wrap gap-1.5">
-            {config.providers.map((p) => (
+            {editableProviders.map((p) => (
               <button
                 key={p.id}
                 type="button"

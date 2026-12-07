@@ -1,6 +1,7 @@
 mod capture;
 mod commands;
 mod config;
+mod local_llm;
 mod mouse_hook;
 mod ocr;
 mod providers;
@@ -11,10 +12,11 @@ mod updater;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use commands::AppState;
+use local_llm::LocalLlmManager;
 
 fn spawn_clipboard_watcher(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
@@ -61,7 +63,7 @@ fn spawn_clipboard_watcher(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
@@ -75,6 +77,7 @@ pub fn run() {
                 captured_bmp: Mutex::new(None),
                 suppress_clipboard_watch: AtomicBool::new(false),
                 last_shown_ms: AtomicU64::new(0),
+                local_llm: LocalLlmManager::default(),
             });
 
             tray::setup_tray(app.handle())?;
@@ -126,7 +129,20 @@ pub fn run() {
             commands::translate_text_stream,
             commands::check_update,
             commands::download_and_install_update,
+            commands::get_local_llm_status,
+            commands::install_local_hunyuan,
+            commands::start_local_hunyuan,
+            commands::stop_local_hunyuan,
+            commands::delete_local_hunyuan_model,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SnapTrans");
+        .build(tauri::generate_context!())
+        .expect("error while building SnapTrans");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.local_llm.stop();
+            }
+        }
+    });
 }
