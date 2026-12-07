@@ -5,11 +5,14 @@
 <h1 align="center">SnapTrans · 秒译</h1>
 
 <p align="center">
-  面向 Windows 桌面端的轻量级即时翻译工具 —— 截图 OCR · 划词快译 · 悬浮卡片 · 自定义大模型
+  轻量级 Windows 桌面端即时翻译工具 —— 高精度离线 OCR · 免费混元离线模型 · 鼠标划词浮标 · 一键回填 · 自定义大模型
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square" alt="Windows" />
+  <a href="https://github.com/seerking/SnapTrans/releases/latest">
+    <img src="https://img.shields.io/github/v/release/seerking/SnapTrans?style=flat-square&color=0ea5e9" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows" />
   <img src="https://img.shields.io/badge/Framework-Tauri%202-24C8DB?style=flat-square" alt="Tauri 2" />
   <img src="https://img.shields.io/badge/Backend-Rust-DEA584?style=flat-square" alt="Rust" />
   <img src="https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-61DAFB?style=flat-square" alt="React" />
@@ -17,26 +20,75 @@
 
 ---
 
+## 快速下载
+
+前往 [GitHub Releases](https://github.com/seerking/SnapTrans/releases/latest) 下载最新 Windows 安装包（`.exe` / `.msi`，约 3~5 MB 轻量主程序，离线模型与高精度 OCR 按需一键拉取）：
+
+- **首次安装**：直接运行 `SnapTrans_x.x.x_x64-setup.exe` 即可。
+- **在线更新**：应用内「设置 → 离线与更新 → 检查更新」支持一键下载并自动安装（含国内代理加速回退）。
+
+---
+
 ## 核心特性
 
-- **截图 OCR 翻译**：全局快捷键触发框选，基于 Windows 原生 `Windows.Media.Ocr` 离线极速识字并自动翻译。
-- **划词 / 剪贴板快译**：一键模拟复制并自动保护/恢复用户原剪贴板，支持可选剪贴板监听模式。
-- **轻量悬浮结果窗**：无边框圆角 Fluent 卡片，支持图钉置顶、失焦隐藏、流式打字机输出、一键复制。
-- **多引擎与自定义大模型**：原生支持 OpenAI 兼容协议（OpenAI / DeepSeek / Moonshot / 通义千问 / Ollama 本地模型）与 DeepL，支持自定义 System Prompt 与流式输出。
-- **极致轻量**：基于 Tauri 2 + Rust 构建，复用系统 WebView2，极低内存与磁盘占用。
+### 1. 双引擎离线截图 OCR（高精度主力 + 零依赖兜底）
+- **RapidOCR（PP-OCR ONNX）离线主力**：应用内一键下载（支持国内镜像加速与断点续传），中英混排、代码截图、暗色背景识别准确率大幅超越系统自带 OCR；内存直传图像（免写盘、免疫中文用户名路径问题）。
+- **Windows 原生 OCR 零依赖兜底**：未安装 RapidOCR 或异常时自动无缝回退至 `Windows.Media.Ocr`（含小图自动 2× 放大与 CJK 断行修复）。
+- **双模式截图遮罩**：支持多显示器虚拟桌面定格截图，按 `Tab` 随时切换 **「识别并翻译」** / **「仅提字复制」**（纯 OCR 提取文字直接写入剪贴板不弹窗）；右键一次撤回选区、二次退出。
+
+### 2. 免费本地离线翻译（腾讯混元 HY-MT1.5-1.8B）
+- 内置托管式 **Tencent HY-MT1.5-1.8B (Q4_K_M, ~1.1 GB)** + `llama.cpp` 推理引擎，应用内一键下载（支持 `hf-mirror` 国内镜像与 HTTP Range 断点续传）。
+- 33 语种高质量离线流式翻译，完全免费且数据不出本机。
+- 自动限制 CPU 线程数并降级为 `BELOW_NORMAL` 后台优先级，推理不卡顿桌面；闲置 10 分钟自动停止释放内存，主程序退出时由 Windows Job Object 自动清理无残留进程。
+
+### 3. 三模式全局划词翻译
+- **小图标浮标模式（默认推荐）**：拖拽选中或双击文字后，在鼠标旁弹出非抢焦小图标，点击即译；支持动态启停 `WH_MOUSE_LL` 钩子与纯内存边界检测，日常点击零阻塞。
+- **松手直接弹窗模式**：选中文字松手直接弹窗翻译。
+- **仅快捷键模式**：完全卸载全局鼠标钩子并销毁浮标进程，零常驻开销。
+- 自动排除终端与资源管理器（Windows Terminal / PowerShell / CMD / Explorer），避免误发 `Ctrl+C`；自动保护并恢复用户原剪贴板。
+
+### 4. 高效桌面交互体验
+- **智能锚定 & 自动中英互译**：结果窗自动贴近选区/鼠标弹出且不超出屏幕工作区；源语言为自动检测时，中文自动翻英文、外文自动翻中文。
+- **一键「回填」原应用**：译文区点击「回填」，自动隐藏窗口并将译文 `Ctrl+V` 粘贴回原输入框。
+- **零体积离线语音朗读（TTS）**：原文与译文均支持一键朗读，自动识别中/英/日/韩等语种。
+- **持久化历史记录 + 搜索**：本地自动保存最近 100 条翻译记录，支持顶部关键词检索、前后翻阅与一键清空。
+- **系统托盘增强 & 静默自启**：托盘右键支持「暂停/恢复鼠标划词」「打开设置」「截图 OCR」；开启开机自启后以 `--silent` 静默常驻托盘。
+
+### 5. 多云端 / 本地大模型支持与安全存储
+- 原生支持 **OpenAI 兼容协议**（OpenAI / DeepSeek / Moonshot / 通义千问 / **Ollama 本地模型自动绕过系统代理**）与 **DeepL REST API**。
+- 支持自定义 Base URL、Model、System Prompt 与一键连通性测试。
+- 所有 API Key 均经 **Windows DPAPI** 加密后落盘，不以明文存储。
+
+---
+
+## 默认快捷键
+
+所有全局快捷键均可在「设置 → 快捷键与划词」中点击键盘直接录制修改：
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Alt + Q` | 截图 OCR（遮罩内按 `Tab` 切换「翻译 / 仅提字复制」） |
+| `Alt + D` | 划词快速翻译 |
+| `Alt + Space` | 呼出 / 隐藏悬浮翻译窗 |
+| `Ctrl + Enter` | 原文框内立即翻译 |
+| `Esc` | 返回主界面 / 隐藏悬浮窗 / 取消截图 |
+
+---
 
 ## 文档
 
 - 产品需求与技术架构设计：[docs/PRD.md](docs/PRD.md)
 
-## 开发环境
+---
+
+## 本地开发与构建
 
 ### 前置依赖
 - [Node.js](https://nodejs.org/) >= 20 & [pnpm](https://pnpm.io/) >= 9
 - [Rust](https://www.rust-lang.org/) >= 1.80
 - Windows 10/11（内置 WebView2 运行时）
 
-### 本地运行
+### 常用命令
 
 ```bash
 # 安装前端依赖
@@ -48,15 +100,6 @@ pnpm dev
 # 启动 Tauri 桌面端开发模式（Windows）
 pnpm tauri dev
 
-# 构建 Windows 安装包 (.msi / .exe)
+# 构建 Windows 安装包 (.exe / .msi)
 pnpm tauri build
 ```
-
-## 默认快捷键
-
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `Alt + Q` | 截图 OCR 翻译 |
-| `Alt + D` | 划词快速翻译 |
-| `Alt + Space` | 呼出 / 隐藏悬浮翻译窗 |
-| `Esc` | 关闭当前悬浮窗 / 取消截图 |
