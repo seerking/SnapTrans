@@ -3,6 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
+use crate::security;
+
 fn default_true() -> bool {
     true
 }
@@ -13,6 +15,23 @@ pub enum ProviderKind {
     OpenaiCompatible,
     Deepl,
     LocalHunyuan,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    /// Show a lightweight non-activating icon near cursor; click to translate (default)
+    Badge,
+    /// Immediately copy & open translator window on drag/double-click
+    Auto,
+    /// Disable mouse hook; only translate via global shortcut
+    ShortcutOnly,
+}
+
+impl Default for SelectionMode {
+    fn default() -> Self {
+        Self::Badge
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +63,8 @@ pub struct AppConfig {
     pub target_lang: String,
     #[serde(default = "default_true")]
     pub mouse_selection_translate: bool,
+    #[serde(default)]
+    pub selection_mode: SelectionMode,
     pub clipboard_watch: bool,
     pub auto_hide_on_blur: bool,
     pub launch_at_startup: bool,
@@ -71,6 +92,7 @@ impl Default for AppConfig {
             source_lang: "auto".into(),
             target_lang: "zh-CN".into(),
             mouse_selection_translate: true,
+            selection_mode: SelectionMode::Badge,
             clipboard_watch: false,
             auto_hide_on_blur: true,
             launch_at_startup: false,
@@ -149,7 +171,13 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
         }
     };
 
-    // Auto-migrate existing users' config.json to include built-in local Hunyuan provider
+    // Decrypt DPAPI-protected API keys in memory
+    for p in &mut cfg.providers {
+        if !p.api_key.is_empty() {
+            p.api_key = security::decrypt_secret(&p.api_key);
+        }
+    }
+
     if !cfg.providers.iter().any(|p| p.kind == ProviderKind::LocalHunyuan) {
         cfg.providers.insert(0, default_hunyuan_provider());
     }
@@ -159,7 +187,16 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
 
 pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     let path = config_file_path(app)?;
-    let raw = serde_json::to_string_pretty(config)
+
+    // Encrypt API keys via Windows DPAPI before writing to disk
+    let mut persisted = config.clone();
+    for p in &mut persisted.providers {
+        if !p.api_key.is_empty() {
+            p.api_key = security::encrypt_secret(&p.api_key);
+        }
+    }
+
+    let raw = serde_json::to_string_pretty(&persisted)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
     let tmp_path = path.with_extension("json.tmp");
     fs::write(&tmp_path, raw).map_err(|e| format!("Failed to write temp config: {e}"))?;

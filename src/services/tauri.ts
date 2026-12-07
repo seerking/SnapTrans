@@ -6,6 +6,7 @@ import {
   type LocalLlmProgressEvent,
   type LocalLlmStatus,
   type OcrRegion,
+  type ProviderConfig,
   type TranslateChunkEvent,
   type UpdateInfo,
   type UpdateProgressEvent,
@@ -289,4 +290,13 @@ export async function subscribeLocalLlmStatus(
   return listen<LocalLlmStatus>("local_llm:status", (event) => {
     handler(event.payload);
   });
+}
+
+export async function testProviderConnection(
+  provider: ProviderConfig
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "预览模式：连接正常 (12 ms)";
+  }
+  return invoke<string>("test_provider_connection", { provider });
 }

@@ -417,3 +417,71 @@ async fn translate_deepl(
 
     Ok(())
 }
+
+/// Quick connectivity & credential check for OpenAI-compatible and DeepL providers.
+pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String> {
+    let start = std::time::Instant::now();
+
+    match provider.kind {
+        ProviderKind::LocalHunyuan => Ok("本地混元模型无需联网测试".into()),
+        ProviderKind::OpenaiCompatible => {
+            if provider.api_key.trim().is_empty() {
+                return Err("请先填写 API Key".into());
+            }
+            let endpoint = format!(
+                "{}/chat/completions",
+                provider.base_url.trim_end_matches('/')
+            );
+            let resp = shared_http_client()
+                .post(&endpoint)
+                .timeout(Duration::from_secs(12))
+                .bearer_auth(provider.api_key.trim())
+                .json(&json!({
+                    "model": provider.model,
+                    "max_tokens": 4,
+                    "temperature": 0.0,
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("连接失败: {e}"))?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let snippet: String = body.chars().take(120).collect();
+                return Err(format!("HTTP {status}: {snippet}"));
+            }
+            let ms = start.elapsed().as_millis();
+            Ok(format!("连接正常 ({ms} ms)"))
+        }
+        ProviderKind::Deepl => {
+            if provider.api_key.trim().is_empty() {
+                return Err("请先填写 DeepL API Key".into());
+            }
+            let resp = shared_http_client()
+                .post(provider.base_url.trim())
+                .timeout(Duration::from_secs(12))
+                .header(
+                    "Authorization",
+                    format!("DeepL-Auth-Key {}", provider.api_key.trim()),
+                )
+                .json(&json!({
+                    "text": ["hello"],
+                    "target_lang": "ZH"
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("DeepL 连接失败: {e}"))?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let snippet: String = body.chars().take(120).collect();
+                return Err(format!("HTTP {status}: {snippet}"));
+            }
+            let ms = start.elapsed().as_millis();
+            Ok(format!("DeepL 连接正常 ({ms} ms)"))
+        }
+    }
+}

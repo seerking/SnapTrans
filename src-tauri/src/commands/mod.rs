@@ -10,10 +10,11 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::task::AbortHandle;
 
 use crate::capture::{self, CapturedScreen, OcrRegion};
-use crate::config::{self, AppConfig};
+use crate::config::{self, AppConfig, ProviderConfig};
 use crate::local_llm::{LocalLlmManager, LocalLlmStatus};
 use crate::ocr;
 use crate::providers;
+use crate::security;
 use crate::shortcuts;
 use crate::updater::{self, UpdateInfo};
 
@@ -26,6 +27,8 @@ pub struct AppState {
     pub last_shown_ms: AtomicU64,
     pub auto_hide_suspended: AtomicBool,
     pub active_translation: Mutex<Option<(String, AbortHandle)>>,
+    pub badge_anchor: Mutex<Option<(i32, i32)>>,
+    pub badge_generation: AtomicU64,
     pub local_llm: LocalLlmManager,
 }
 
@@ -136,6 +139,142 @@ pub fn prewarm_overlay_window(app: AppHandle) {
     });
 }
 
+#[cfg(target_os = "windows")]
+fn apply_no_activate_style(win: &WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    if let Ok(raw_hwnd) = win.hwnd() {
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next = ex | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_no_activate_style(_win: &WebviewWindow) {}
+
+fn ensure_trigger_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window("trigger") {
+        return Ok(existing);
+    }
+
+    let win = WebviewWindowBuilder::new(app, "trigger", WebviewUrl::App("trigger.html".into()))
+        .title("SnapTrans Trigger")
+        .inner_size(36.0, 36.0)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .resizable(false)
+        .skip_taskbar(true)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("无法初始化划词浮标窗: {e}"))?;
+
+    apply_no_activate_style(&win);
+    Ok(win)
+}
+
+pub fn prewarm_trigger_window(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let _ = ensure_trigger_window(&app);
+    });
+}
+
+pub fn is_point_inside_trigger(app: &AppHandle, x: i32, y: i32) -> bool {
+    let Some(win) = app.get_webview_window("trigger") else {
+        return false;
+    };
+    if !win.is_visible().unwrap_or(false) {
+        return false;
+    }
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
+        return false;
+    };
+    x >= pos.x && x <= pos.x + size.width as i32 && y >= pos.y && y <= pos.y + size.height as i32
+}
+
+pub fn hide_trigger_badge(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("trigger") {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+        }
+    }
+}
+
+/// Shows the 36x36 floating icon near `(x, y)` without stealing focus from the user's active app.
+pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
+    let Ok(win) = ensure_trigger_window(app) else {
+        return;
+    };
+
+    let (mut px, mut py) = (x + 12, y + 12);
+    if let Some((left, top, right, bottom)) = capture::get_monitor_work_area_for_point(x, y) {
+        let size = win.outer_size().map(|s| s.width as i32).unwrap_or(44);
+        if px + size > right - 6 {
+            px = (x - size - 12).max(left + 6);
+        }
+        if py + size > bottom - 6 {
+            py = (y - size - 12).max(top + 6);
+        }
+    }
+
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.badge_anchor.lock() {
+        *guard = Some((x, y));
+    };
+    let gen = state.badge_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        };
+        if let Ok(raw_hwnd) = win.hwnd() {
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(raw_hwnd.0),
+                    HWND_TOPMOST,
+                    px,
+                    py,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        } else {
+            let _ = win.set_position(PhysicalPosition::new(px, py));
+            let _ = win.show();
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win.set_position(PhysicalPosition::new(px, py));
+        let _ = win.show();
+    }
+
+    // Auto-hide badge after 3.2s if user ignores it
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        if let Some(st) = app_clone.try_state::<AppState>() {
+            if st.badge_generation.load(Ordering::SeqCst) == gen {
+                hide_trigger_badge(&app_clone);
+            }
+        }
+    });
+}
+
 pub fn close_overlay_window(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.hide();
@@ -221,12 +360,12 @@ pub fn save_config(
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> Result<(), String> {
-    let prev_shortcuts = {
+    let (prev_shortcuts, prev_autostart) = {
         let guard = state
             .config
             .lock()
             .map_err(|e| format!("读取配置锁失败: {e}"))?;
-        guard.shortcuts.clone()
+        (guard.shortcuts.clone(), guard.launch_at_startup)
     };
 
     let shortcuts_changed = prev_shortcuts.screenshot != config.shortcuts.screenshot
@@ -235,10 +374,13 @@ pub fn save_config(
 
     if shortcuts_changed {
         if let Err(err) = shortcuts::reload_shortcuts(&app, &config.shortcuts) {
-            // Rollback to previous shortcuts if new binding fails
             let _ = shortcuts::reload_shortcuts(&app, &prev_shortcuts);
             return Err(err);
         }
+    }
+
+    if prev_autostart != config.launch_at_startup {
+        security::set_launch_at_startup(config.launch_at_startup)?;
     }
 
     config::save_config(&app, &config)?;
@@ -575,4 +717,19 @@ pub fn delete_local_hunyuan_model(
     state: State<'_, AppState>,
 ) -> Result<LocalLlmStatus, String> {
     state.local_llm.delete_model(&app)
+}
+
+#[tauri::command]
+pub async fn trigger_selection_from_badge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    hide_trigger_badge(&app);
+    let anchor = state.badge_anchor.lock().ok().and_then(|g| *g);
+    capture_selection_text_inner(app, true, anchor).await
+}
+
+#[tauri::command]
+pub async fn test_provider_connection(provider: ProviderConfig) -> Result<String, String> {
+    providers::test_connection(&provider).await
 }

@@ -1,4 +1,5 @@
 export type ProviderKind = "openai_compatible" | "deepl" | "local_hunyuan";
+export type SelectionMode = "badge" | "auto" | "shortcut_only";
 
 export interface ProviderConfig {
   id: string;
@@ -22,6 +23,7 @@ export interface AppConfig {
   sourceLang: string;
   targetLang: string;
   mouseSelectionTranslate: boolean;
+  selectionMode: SelectionMode;
   clipboardWatch: boolean;
   autoHideOnBlur: boolean;
   launchAtStartup: boolean;
@@ -101,6 +103,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   sourceLang: "auto",
   targetLang: "zh-CN",
   mouseSelectionTranslate: true,
+  selectionMode: "badge",
   clipboardWatch: false,
   autoHideOnBlur: true,
   launchAtStartup: false,

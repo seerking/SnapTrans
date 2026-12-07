@@ -5,6 +5,7 @@ mod local_llm;
 mod mouse_hook;
 mod ocr;
 mod providers;
+mod security;
 mod shortcuts;
 mod tray;
 mod updater;
@@ -100,6 +101,8 @@ pub fn run() {
                 last_shown_ms: AtomicU64::new(0),
                 auto_hide_suspended: AtomicBool::new(false),
                 active_translation: Mutex::new(None),
+                badge_anchor: Mutex::new(None),
+                badge_generation: AtomicU64::new(0),
                 local_llm: LocalLlmManager::default(),
             });
 
@@ -110,6 +113,7 @@ pub fn run() {
             spawn_local_llm_idle_watchdog(app.handle().clone());
             mouse_hook::start_mouse_selection_hook(app.handle().clone());
             commands::prewarm_overlay_window(app.handle().clone());
+            commands::prewarm_trigger_window(app.handle().clone());
 
             // Auto-hide main window on blur when not pinned & not suspended (e.g. inside Settings)
             if let Some(main_win) = app.get_webview_window("main") {
@@ -155,8 +159,10 @@ pub fn run() {
             commands::get_screenshot_bmp,
             commands::capture_and_ocr,
             commands::capture_selection_text,
+            commands::trigger_selection_from_badge,
             commands::cancel_translation,
             commands::translate_text_stream,
+            commands::test_provider_connection,
             commands::check_update,
             commands::download_and_install_update,
             commands::get_local_llm_status,
