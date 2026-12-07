@@ -1,0 +1,123 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  DEFAULT_CONFIG,
+  type AppConfig,
+  type OcrRegion,
+  type TranslateChunkEvent,
+} from "../types/translator";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+const LOCAL_STORAGE_KEY = "snaptrans_config_v1";
+
+export async function loadConfig(): Promise<AppConfig> {
+  if (!isTauriRuntime()) {
+    try {
+      const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+      return raw ? { ...DEFAULT_CONFIG, ...JSON.parse(raw) } : DEFAULT_CONFIG;
+    } catch {
+      return DEFAULT_CONFIG;
+    }
+  }
+  return invoke<AppConfig>("get_config");
+}
+
+export async function saveConfig(config: AppConfig): Promise<void> {
+  if (!isTauriRuntime()) {
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(config));
+    return;
+  }
+  await invoke("save_config", { config });
+}
+
+export async function setAlwaysOnTop(pinned: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_window_pinned", { pinned });
+}
+
+export async function hideCurrentWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("hide_main_window");
+}
+
+export async function startScreenshotCapture(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_screenshot_overlay");
+}
+
+export async function captureAndOcrRegion(region: OcrRegion): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `[Mock OCR] Region (${region.x}, ${region.y}, ${region.width}x${region.height})`;
+  }
+  return invoke<string>("capture_and_ocr", { region });
+}
+
+export async function triggerSelectionCapture(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "SnapTrans makes desktop translation effortless and instant.";
+  }
+  return invoke<string>("capture_selection_text");
+}
+
+export async function requestTranslation(params: {
+  requestId: string;
+  text: string;
+  sourceLang: string;
+  targetLang: string;
+  providerId: string;
+}): Promise<void> {
+  if (!isTauriRuntime()) {
+    // Browser preview fallback: simulate streaming translation
+    const demoText = `【预览模式译文 → ${params.targetLang}】\n${params.text}`;
+    let i = 0;
+    const timer = window.setInterval(() => {
+      i += 4;
+      const delta = demoText.slice(i - 4, i);
+      const done = i >= demoText.length;
+      window.dispatchEvent(
+        new CustomEvent<TranslateChunkEvent>("snaptrans:chunk", {
+          detail: { requestId: params.requestId, delta, done },
+        })
+      );
+      if (done) window.clearInterval(timer);
+    }, 35);
+    return;
+  }
+
+  await invoke("translate_text_stream", {
+    requestId: params.requestId,
+    text: params.text,
+    sourceLang: params.sourceLang,
+    targetLang: params.targetLang,
+    providerId: params.providerId,
+  });
+}
+
+export async function subscribeTranslateChunks(
+  handler: (event: TranslateChunkEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    const listener = (ev: Event) => {
+      handler((ev as CustomEvent<TranslateChunkEvent>).detail);
+    };
+    window.addEventListener("snaptrans:chunk", listener);
+    return () => window.removeEventListener("snaptrans:chunk", listener);
+  }
+  return listen<TranslateChunkEvent>("translate:chunk", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function subscribeIncomingText(
+  handler: (text: string) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<string>("snaptrans:incoming-text", (event) => {
+    handler(event.payload);
+  });
+}

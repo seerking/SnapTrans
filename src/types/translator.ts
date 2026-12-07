@@ -1,0 +1,102 @@
+export type ProviderKind = "openai_compatible" | "deepl";
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  enabled: boolean;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  systemPrompt?: string;
+}
+
+export interface ShortcutConfig {
+  screenshot: string;
+  selection: string;
+  toggleWindow: string;
+}
+
+export interface AppConfig {
+  activeProviderId: string;
+  sourceLang: string;
+  targetLang: string;
+  clipboardWatch: boolean;
+  autoHideOnBlur: boolean;
+  launchAtStartup: boolean;
+  shortcuts: ShortcutConfig;
+  providers: ProviderConfig[];
+}
+
+export interface TranslateChunkEvent {
+  requestId: string;
+  delta: string;
+  done: boolean;
+  error?: string;
+}
+
+export interface OcrRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export const LANGUAGES = [
+  { code: "auto", label: "自动检测" },
+  { code: "zh-CN", label: "简体中文" },
+  { code: "zh-TW", label: "繁體中文" },
+  { code: "en", label: "English" },
+  { code: "ja", label: "日本語" },
+  { code: "ko", label: "한국어" },
+  { code: "fr", label: "Français" },
+  { code: "de", label: "Deutsch" },
+  { code: "es", label: "Español" },
+] as const;
+
+export const DEFAULT_CONFIG: AppConfig = {
+  activeProviderId: "openai-default",
+  sourceLang: "auto",
+  targetLang: "zh-CN",
+  clipboardWatch: false,
+  autoHideOnBlur: true,
+  launchAtStartup: false,
+  shortcuts: {
+    screenshot: "Alt+Q",
+    selection: "Alt+D",
+    toggleWindow: "Alt+Space",
+  },
+  providers: [
+    {
+      id: "openai-default",
+      name: "OpenAI / 兼容大模型",
+      kind: "openai_compatible",
+      enabled: true,
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "",
+      model: "gpt-4o-mini",
+      systemPrompt:
+        "You are SnapTrans, a precise and natural translator. Translate the user's text directly into the target language without extra explanation.",
+    },
+    {
+      id: "ollama-local",
+      name: "Ollama 本地模型",
+      kind: "openai_compatible",
+      enabled: true,
+      baseUrl: "http://127.0.0.1:11434/v1",
+      apiKey: "ollama",
+      model: "qwen2.5:7b",
+      systemPrompt:
+        "Translate the user's text accurately and naturally into the target language. Output only the translation.",
+    },
+    {
+      id: "deepl-default",
+      name: "DeepL API",
+      kind: "deepl",
+      enabled: true,
+      baseUrl: "https://api-free.deepl.com/v2/translate",
+      apiKey: "",
+      model: "default",
+    },
+  ],
+};
