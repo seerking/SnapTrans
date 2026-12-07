@@ -106,10 +106,10 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
         let state = app.state::<AppState>();
         if let Ok(mut guard) = state.captured_screen.lock() {
             *guard = Some(captured);
-        }
+        };
         if let Ok(mut guard) = state.captured_bmp_url.lock() {
             *guard = Some(bmp_url);
-        }
+        };
     }
 
     let overlay = WebviewWindowBuilder::new(&app, "overlay", WebviewUrl::App("overlay.html".into()))
