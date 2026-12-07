@@ -12,6 +12,7 @@
     "core:window:allow-set-always-on-top",
     "core:window:allow-close",
     "global-shortcut:default",
-    "clipboard-manager:default"
+    "clipboard-manager:default",
+    "updater:default"
   ]
 }

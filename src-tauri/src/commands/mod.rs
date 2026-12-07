@@ -909,8 +909,8 @@ pub async fn translate_text_stream(
 }
 
 #[tauri::command]
-pub async fn check_update() -> Result<UpdateInfo, String> {
-    updater::check_for_update().await
+pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    updater::check_for_update(&app).await
 }
 
 #[tauri::command]

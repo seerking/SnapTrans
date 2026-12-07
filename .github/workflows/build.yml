@@ -42,6 +42,9 @@ jobs:
         run: pnpm build
 
       - name: Build Tauri app (Windows)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm tauri build
 
       - name: Upload Windows installers
@@ -50,7 +53,9 @@ jobs:
           name: snaptrans-windows-bundle
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.sig
             src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/msi/*.sig
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -58,8 +63,34 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
-          $nsis = (Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1).FullName
-          $msi = (Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" | Select-Object -First 1).FullName
-          gh release create $tag $nsis $msi `
+          $version = $tag.TrimStart('v', 'V')
+          $nsis = (Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1)
+          $nsisSig = (Get-ChildItem "src-tauri/target/release/bundle/nsis/*.sig" | Select-Object -First 1)
+          $msi = (Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" | Select-Object -First 1)
+          $msiSig = (Get-ChildItem "src-tauri/target/release/bundle/msi/*.sig" | Select-Object -First 1)
+
+          $files = @($nsis.FullName, $msi.FullName)
+          if ($nsisSig) { $files += $nsisSig.FullName }
+          if ($msiSig) { $files += $msiSig.FullName }
+
+          if ($nsisSig) {
+            $sigContent = (Get-Content $nsisSig.FullName -Raw).Trim()
+            $latestJson = @{
+              version = $version
+              notes = "SnapTrans $tag"
+              pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              platforms = @{
+                "windows-x86_64" = @{
+                  signature = $sigContent
+                  url = "https://github.com/seerking/SnapTrans/releases/download/$tag/$($nsis.Name)"
+                }
+              }
+            } | ConvertTo-Json -Depth 4
+            $latestPath = Join-Path $env:TEMP "latest.json"
+            [System.IO.File]::WriteAllText($latestPath, $latestJson)
+            $files += $latestPath
+          }
+
+          gh release create $tag @files `
             --title "SnapTrans · 秒译 $tag" `
             --generate-notes
