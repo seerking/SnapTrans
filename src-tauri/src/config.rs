@@ -136,10 +136,18 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
     if !path.exists() {
         return AppConfig::default();
     }
-    let mut cfg = fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
-        .unwrap_or_default();
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => return AppConfig::default(),
+    };
+    let mut cfg = match serde_json::from_str::<AppConfig>(&raw) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let backup = path.with_extension("json.corrupt");
+            let _ = fs::copy(&path, backup);
+            AppConfig::default()
+        }
+    };
 
     // Auto-migrate existing users' config.json to include built-in local Hunyuan provider
     if !cfg.providers.iter().any(|p| p.kind == ProviderKind::LocalHunyuan) {
@@ -153,5 +161,7 @@ pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     let path = config_file_path(app)?;
     let raw = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(path, raw).map_err(|e| format!("Failed to write config: {e}"))
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, raw).map_err(|e| format!("Failed to write temp config: {e}"))?;
+    fs::rename(&tmp_path, &path).map_err(|e| format!("Failed to commit config: {e}"))
 }

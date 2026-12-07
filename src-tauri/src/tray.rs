@@ -4,7 +4,7 @@ use tauri::{
     AppHandle,
 };
 
-use crate::commands::{open_screenshot_overlay_async, toggle_main_window};
+use crate::commands::{open_screenshot_overlay, toggle_main_window};
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "显示 / 隐藏悬浮窗", true, None::<&str>)?;
@@ -22,7 +22,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "screenshot" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = open_screenshot_overlay_async(handle).await;
+                    let _ = open_screenshot_overlay(handle).await;
                 });
             }
             "quit" => app.exit(0),

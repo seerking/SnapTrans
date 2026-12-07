@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+const BMP_HEADER_LEN: usize = 54;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VirtualScreenBounds {
     pub x: i32,
@@ -18,15 +20,26 @@ pub struct OcrRegion {
     pub height: u32,
 }
 
+/// Single-allocation captured screen buffer: 54-byte 32-bit top-down BMP header followed
+/// directly by raw BGRA8 pixels, eliminating double-buffer memory spikes.
 #[derive(Debug, Clone)]
 pub struct CapturedScreen {
     pub bounds: VirtualScreenBounds,
-    pub bgra: Vec<u8>,
+    pub bmp: Vec<u8>,
 }
 
 impl CapturedScreen {
+    pub fn pixels(&self) -> &[u8] {
+        if self.bmp.len() > BMP_HEADER_LEN {
+            &self.bmp[BMP_HEADER_LEN..]
+        } else {
+            &[]
+        }
+    }
+
     /// Crops a sub-region (relative to `bounds` origin) with safe clamping.
     pub fn crop_bgra8(&self, region: &OcrRegion) -> Result<(Vec<u8>, u32, u32), String> {
+        let pixels = self.pixels();
         let max_w = self.bounds.width as i32;
         let max_h = self.bounds.height as i32;
 
@@ -49,45 +62,35 @@ impl CapturedScreen {
             let src_y = (y0 as usize) + row;
             let start = src_y * stride + (x0 as usize) * 4;
             let end = start + row_bytes;
-            if end > self.bgra.len() {
+            if end > pixels.len() {
                 return Err("裁切越界".into());
             }
-            out.extend_from_slice(&self.bgra[start..end]);
+            out.extend_from_slice(&pixels[start..end]);
         }
 
         Ok((out, cw, ch))
     }
+}
 
-    /// Encodes the captured BGRA8 buffer as raw 32-bit top-down BMP bytes (zero compression, zero base64).
-    pub fn to_bmp_bytes(&self) -> Vec<u8> {
-        let w = self.bounds.width;
-        let h = self.bounds.height;
-        let pixel_bytes = self.bgra.len() as u32;
-        let file_size = 54u32.saturating_add(pixel_bytes);
+#[cfg(target_os = "windows")]
+fn write_bmp_header(dst: &mut [u8], w: u32, h: u32, pixel_bytes: u32) {
+    let file_size = (BMP_HEADER_LEN as u32).saturating_add(pixel_bytes);
+    dst[0..2].copy_from_slice(b"BM");
+    dst[2..6].copy_from_slice(&file_size.to_le_bytes());
+    dst[6..10].copy_from_slice(&0u32.to_le_bytes());
+    dst[10..14].copy_from_slice(&(BMP_HEADER_LEN as u32).to_le_bytes());
 
-        let mut bmp = Vec::with_capacity(file_size as usize);
-        // BITMAPFILEHEADER (14 bytes)
-        bmp.extend_from_slice(b"BM");
-        bmp.extend_from_slice(&file_size.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
-        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
-
-        // BITMAPINFOHEADER (40 bytes)
-        bmp.extend_from_slice(&40u32.to_le_bytes()); // header size
-        bmp.extend_from_slice(&(w as i32).to_le_bytes());
-        bmp.extend_from_slice(&(-(h as i32)).to_le_bytes()); // negative height => top-down DIB
-        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
-        bmp.extend_from_slice(&32u16.to_le_bytes()); // bpp (BGRA)
-        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-        bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
-        bmp.extend_from_slice(&0i32.to_le_bytes());
-        bmp.extend_from_slice(&0i32.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-
-        bmp.extend_from_slice(&self.bgra);
-        bmp
-    }
+    dst[14..18].copy_from_slice(&40u32.to_le_bytes());
+    dst[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    dst[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes()); // top-down DIB
+    dst[26..28].copy_from_slice(&1u16.to_le_bytes());
+    dst[28..30].copy_from_slice(&32u16.to_le_bytes());
+    dst[30..34].copy_from_slice(&0u32.to_le_bytes());
+    dst[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
+    dst[38..42].copy_from_slice(&0i32.to_le_bytes());
+    dst[42..46].copy_from_slice(&0i32.to_le_bytes());
+    dst[46..50].copy_from_slice(&0u32.to_le_bytes());
+    dst[50..54].copy_from_slice(&0u32.to_le_bytes());
 }
 
 #[cfg(target_os = "windows")]
@@ -121,7 +124,7 @@ pub fn get_virtual_screen_bounds() -> VirtualScreenBounds {
     }
 }
 
-/// Captures the entire virtual desktop (all monitors) as BGRA8 pixels before showing the overlay.
+/// Captures the entire virtual desktop directly into a single BMP+BGRA8 buffer.
 #[cfg(target_os = "windows")]
 pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
     use std::mem::size_of;
@@ -141,7 +144,16 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             return Err("GetDC 失败".into());
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(None, screen_dc);
+            return Err("CreateCompatibleDC 失败".into());
+        }
         let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+        if bitmap.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return Err("CreateCompatibleBitmap 失败".into());
+        }
         let old_obj = SelectObject(mem_dc, bitmap);
 
         let blt_ok = BitBlt(
@@ -160,7 +172,7 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width,
-                biHeight: -height, // top-down DIB
+                biHeight: -height,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -169,13 +181,16 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             ..Default::default()
         };
 
-        let mut buffer = vec![0u8; (width as usize) * (height as usize) * 4];
+        let pixel_bytes = (width as usize) * (height as usize) * 4;
+        let mut bmp = vec![0u8; BMP_HEADER_LEN + pixel_bytes];
+        write_bmp_header(&mut bmp[..BMP_HEADER_LEN], bounds.width, bounds.height, pixel_bytes as u32);
+
         let lines = GetDIBits(
             mem_dc,
             bitmap,
             0,
             height as u32,
-            Some(buffer.as_mut_ptr() as *mut _),
+            Some(bmp[BMP_HEADER_LEN..].as_mut_ptr() as *mut _),
             &mut bmi,
             DIB_RGB_COLORS,
         );
@@ -189,16 +204,45 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             return Err("截屏读取像素失败".into());
         }
 
-        Ok(CapturedScreen {
-            bounds,
-            bgra: buffer,
-        })
+        Ok(CapturedScreen { bounds, bmp })
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
     Err("屏幕捕获模块仅支持 Windows 平台".into())
+}
+
+/// Returns the monitor work area `(left, top, right, bottom)` in physical pixels for a screen point.
+#[cfg(target_os = "windows")]
+pub fn get_monitor_work_area_for_point(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let r = info.rcWork;
+            Some((r.left, r.top, r.right, r.bottom))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_monitor_work_area_for_point(_x: i32, _y: i32) -> Option<(i32, i32, i32, i32)> {
+    None
 }
 
 /// Waits briefly for modifier keys (Alt/Ctrl/Shift/Win) to release, capped to avoid sluggish UX.
@@ -292,6 +336,56 @@ pub fn is_foreground_our_process() -> bool {
 
 #[cfg(not(target_os = "windows"))]
 pub fn is_foreground_our_process() -> bool {
+    false
+}
+
+/// Returns true if the foreground process is a terminal or shell where injecting Ctrl+C
+/// could send SIGINT or copy files unexpectedly.
+#[cfg(target_os = "windows")]
+pub fn is_foreground_blacklisted_for_auto_copy() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::K32GetModuleBaseNameW;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    const BLACKLIST: &[&str] = &[
+        "windowsterminal.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "conhost.exe",
+        "mintty.exe",
+        "wezterm-gui.exe",
+        "alacritty.exe",
+        "explorer.exe",
+    ];
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 260];
+        let len = K32GetModuleBaseNameW(handle, None, &mut buf);
+        let _ = CloseHandle(handle);
+        if len == 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        BLACKLIST.iter().any(|&b| b == name)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_foreground_blacklisted_for_auto_copy() -> bool {
     false
 }
 

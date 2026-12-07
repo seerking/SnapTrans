@@ -34,32 +34,39 @@ export function ScreenshotOverlay() {
   };
 
   useEffect(() => {
-    let unlistenActivate: (() => void) | undefined;
-    let unlistenClear: (() => void) | undefined;
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
 
-    void subscribeOverlayActivate(async (payload) => {
-      setStart(null);
-      setCurrent(null);
-      setBusy(false);
-      setDims(payload);
-      try {
-        const url = await fetchScreenshotBmpBlobUrl();
-        replaceBlobUrl(url);
-      } catch {
-        await closeScreenshotOverlay();
-      }
-    }).then((fn) => {
-      unlistenActivate = fn;
-    });
+    const register = (p: Promise<() => void>) => {
+      void p.then((fn) => {
+        if (cancelled) fn();
+        else unlisteners.push(fn);
+      });
+    };
 
-    void subscribeOverlayClear(() => {
-      setStart(null);
-      setCurrent(null);
-      setBusy(false);
-      replaceBlobUrl("");
-    }).then((fn) => {
-      unlistenClear = fn;
-    });
+    register(
+      subscribeOverlayActivate(async (payload) => {
+        setStart(null);
+        setCurrent(null);
+        setBusy(false);
+        setDims(payload);
+        try {
+          const url = await fetchScreenshotBmpBlobUrl();
+          if (!cancelled) replaceBlobUrl(url);
+        } catch {
+          await closeScreenshotOverlay();
+        }
+      })
+    );
+
+    register(
+      subscribeOverlayClear(() => {
+        setStart(null);
+        setCurrent(null);
+        setBusy(false);
+        replaceBlobUrl("");
+      })
+    );
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -70,8 +77,10 @@ export function ScreenshotOverlay() {
     window.addEventListener("keydown", onKeyDown, true);
 
     return () => {
-      unlistenActivate?.();
-      unlistenClear?.();
+      cancelled = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
       window.removeEventListener("keydown", onKeyDown, true);
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
@@ -88,6 +97,15 @@ export function ScreenshotOverlay() {
           height: Math.abs(current.y - start.y),
         }
       : null;
+
+  const handleRightCancel = () => {
+    if (start || current) {
+      setStart(null);
+      setCurrent(null);
+      return;
+    }
+    void closeScreenshotOverlay();
+  };
 
   const handleMouseUp = async () => {
     if (busy) return;
@@ -124,7 +142,7 @@ export function ScreenshotOverlay() {
       onMouseDown={(e) => {
         if (busy) return;
         if (e.button === 2) {
-          void closeScreenshotOverlay();
+          handleRightCancel();
           return;
         }
         setStart({ x: e.clientX, y: e.clientY });
@@ -136,7 +154,7 @@ export function ScreenshotOverlay() {
       onMouseUp={() => void handleMouseUp()}
       onContextMenu={(e) => {
         e.preventDefault();
-        void closeScreenshotOverlay();
+        handleRightCancel();
       }}
       className="relative h-screen w-screen cursor-crosshair overflow-hidden bg-slate-950 select-none"
     >
@@ -158,7 +176,7 @@ export function ScreenshotOverlay() {
         onMouseUp={(e) => e.stopPropagation()}
         className="fixed top-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-full bg-slate-900/90 px-4 py-1.5 text-xs font-medium text-white shadow-xl"
       >
-        <span>拖拽框选需要翻译的区域 · 右键或 ESC 取消</span>
+        <span>拖拽框选区域 · 右键撤回/退出 · ESC 取消</span>
         <button
           type="button"
           onClick={() => void closeScreenshotOverlay()}

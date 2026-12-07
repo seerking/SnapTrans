@@ -1,11 +1,17 @@
 use futures_util::StreamExt;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
-use tauri::{AppHandle, Emitter};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::{AsyncWriteExt, BufWriter};
+
+use crate::commands::AppState;
+use crate::providers::shared_http_client;
 
 const REPO_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/seerking/SnapTrans/releases/latest";
+
+static UPDATE_DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,16 +62,18 @@ fn parse_semver(raw: &str) -> (u64, u64, u64) {
     )
 }
 
+fn is_allowed_release_url(url: &str) -> bool {
+    url.starts_with("https://github.com/seerking/SnapTrans/releases/download/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
 pub async fn check_for_update() -> Result<UpdateInfo, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
 
-    let client = Client::builder()
-        .user_agent(format!("SnapTrans/{current_version}"))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
-
-    let resp = client
+    let resp = shared_http_client()
         .get(REPO_LATEST_RELEASE_API)
+        .timeout(Duration::from_secs(15))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -88,7 +96,6 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
 
     let has_update = parse_semver(&latest_version) > parse_semver(&current_version);
 
-    // Prefer NSIS .exe setup installer, fallback to .msi
     let chosen_asset = release
         .assets
         .iter()
@@ -107,15 +114,29 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
     })
 }
 
+struct UpdateFlagGuard;
+impl Drop for UpdateFlagGuard {
+    fn drop(&mut self) {
+        UPDATE_DOWNLOAD_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
 pub async fn download_and_install(
     app: AppHandle,
     download_url: String,
     asset_name: String,
 ) -> Result<(), String> {
-    let client = Client::builder()
-        .user_agent(format!("SnapTrans/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+    if !is_allowed_release_url(&download_url) {
+        return Err("拒绝下载非官方 Release 域名安装包".into());
+    }
+
+    if UPDATE_DOWNLOAD_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("更新正在下载中，请勿重复点击".into());
+    }
+    let _guard = UpdateFlagGuard;
 
     let _ = app.emit(
         "update:progress",
@@ -127,7 +148,7 @@ pub async fn download_and_install(
         },
     );
 
-    let resp = client
+    let resp = shared_http_client()
         .get(&download_url)
         .send()
         .await
@@ -142,22 +163,32 @@ pub async fn download_and_install(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
         .collect::<String>();
-    let target_path = std::env::temp_dir().join(if safe_name.is_empty() {
+    let final_name = if safe_name.is_empty() {
         "SnapTrans-update-setup.exe".to_string()
     } else {
         safe_name
-    });
+    };
 
-    let mut file = std::fs::File::create(&target_path)
+    let target_path = std::env::temp_dir().join(&final_name);
+    let part_path = target_path.with_extension("part");
+
+    let file = tokio::fs::File::create(&part_path)
+        .await
         .map_err(|e| format!("创建临时安装文件失败: {e}"))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
 
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_percent: u8 = 0;
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+        .await
+        .map_err(|_| "下载安装包超时".to_string())?
+    {
         let bytes = chunk.map_err(|e| format!("读取下载流失败: {e}"))?;
-        file.write_all(&bytes)
+        writer
+            .write_all(&bytes)
+            .await
             .map_err(|e| format!("写入安装包失败: {e}"))?;
         downloaded += bytes.len() as u64;
 
@@ -167,7 +198,7 @@ pub async fn download_and_install(
             0
         };
 
-        if percent != last_percent || downloaded == total {
+        if percent != last_percent || (total > 0 && downloaded == total) {
             last_percent = percent;
             let _ = app.emit(
                 "update:progress",
@@ -181,8 +212,22 @@ pub async fn download_and_install(
         }
     }
 
-    file.flush().map_err(|e| format!("刷新文件失败: {e}"))?;
-    drop(file);
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("刷新文件失败: {e}"))?;
+    drop(writer);
+
+    if total > 0 && downloaded != total {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("安装包下载不完整（{downloaded}/{total} 字节），已取消安装"));
+    }
+
+    if target_path.exists() {
+        let _ = std::fs::remove_file(&target_path);
+    }
+    std::fs::rename(&part_path, &target_path)
+        .map_err(|e| format!("准备安装包失败: {e}"))?;
 
     let _ = app.emit(
         "update:progress",
@@ -193,6 +238,11 @@ pub async fn download_and_install(
             status: "installing".into(),
         },
     );
+
+    // Explicitly stop local llama-server before exiting for installer
+    if let Some(state) = app.try_state::<AppState>() {
+        state.local_llm.stop();
+    }
 
     #[cfg(target_os = "windows")]
     {

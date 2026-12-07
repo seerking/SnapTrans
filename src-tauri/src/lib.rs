@@ -9,7 +9,7 @@ mod shortcuts;
 mod tray;
 mod updater;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
@@ -20,20 +20,25 @@ use local_llm::LocalLlmManager;
 
 fn spawn_clipboard_watcher(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut last_seq = capture::get_clipboard_sequence_number();
         let mut last_text = String::new();
+        {
+            let state = app.state::<AppState>();
+            state
+                .last_clipboard_seq
+                .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+        }
 
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
 
-            let seq = capture::get_clipboard_sequence_number();
-            if seq == last_seq {
-                continue;
-            }
-            last_seq = seq;
-
             let state = app.state::<AppState>();
             if state.suppress_clipboard_watch.load(Ordering::SeqCst) {
+                continue;
+            }
+
+            let seq = capture::get_clipboard_sequence_number();
+            let prev = state.last_clipboard_seq.swap(seq, Ordering::SeqCst);
+            if seq == prev {
                 continue;
             }
 
@@ -61,6 +66,16 @@ fn spawn_clipboard_watcher(app: tauri::AppHandle) {
     });
 }
 
+fn spawn_local_llm_idle_watchdog(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let state = app.state::<AppState>();
+            state.local_llm.stop_if_idle(&app);
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -80,9 +95,11 @@ pub fn run() {
                 config: Mutex::new(loaded),
                 pinned: Mutex::new(false),
                 captured_screen: Mutex::new(None),
-                captured_bmp: Mutex::new(None),
                 suppress_clipboard_watch: AtomicBool::new(false),
+                last_clipboard_seq: AtomicU32::new(capture::get_clipboard_sequence_number()),
                 last_shown_ms: AtomicU64::new(0),
+                auto_hide_suspended: AtomicBool::new(false),
+                active_translation: Mutex::new(None),
                 local_llm: LocalLlmManager::default(),
             });
 
@@ -90,16 +107,20 @@ pub fn run() {
 
             let _ = shortcuts::reload_shortcuts(app.handle(), &initial_shortcuts);
             spawn_clipboard_watcher(app.handle().clone());
+            spawn_local_llm_idle_watchdog(app.handle().clone());
             mouse_hook::start_mouse_selection_hook(app.handle().clone());
             commands::prewarm_overlay_window(app.handle().clone());
 
-            // Auto-hide main window on blur when not pinned, with 350ms grace period after show()
+            // Auto-hide main window on blur when not pinned & not suspended (e.g. inside Settings)
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_handle = main_win.clone();
                 let app_handle = app.handle().clone();
                 main_win.on_window_event(move |event| {
                     if let WindowEvent::Focused(false) = event {
                         let state = app_handle.state::<AppState>();
+                        if state.auto_hide_suspended.load(Ordering::SeqCst) {
+                            return;
+                        }
                         let elapsed = commands::now_ms()
                             .saturating_sub(state.last_shown_ms.load(Ordering::SeqCst));
                         if elapsed < 350 {
@@ -126,12 +147,15 @@ pub fn run() {
             commands::suspend_shortcuts,
             commands::resume_shortcuts,
             commands::set_window_pinned,
+            commands::set_auto_hide_suspended,
             commands::hide_main_window,
+            commands::write_clipboard_text,
             commands::open_screenshot_overlay,
             commands::close_screenshot_overlay,
             commands::get_screenshot_bmp,
             commands::capture_and_ocr,
             commands::capture_selection_text,
+            commands::cancel_translation,
             commands::translate_text_stream,
             commands::check_update,
             commands::download_and_install_update,

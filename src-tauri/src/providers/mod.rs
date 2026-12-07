@@ -3,7 +3,9 @@ use crate::config::{ProviderConfig, ProviderKind};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,6 +40,33 @@ struct DeepLResponse {
 #[derive(Debug, Deserialize)]
 struct DeepLTranslation {
     text: String,
+}
+
+pub fn shared_http_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .user_agent(format!("SnapTrans/{}", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
+/// Dedicated HTTP client with `.no_proxy()` for localhost `llama-server` requests,
+/// preventing system proxies (e.g. Clash/V2Ray) from hijacking 127.0.0.1.
+pub fn shared_local_client() -> &'static Client {
+    static LOCAL_CLIENT: OnceLock<Client> = OnceLock::new();
+    LOCAL_CLIENT.get_or_init(|| {
+        Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
 }
 
 fn target_lang_zh_name(code: &str) -> &'static str {
@@ -102,58 +131,90 @@ pub async fn translate_stream(
     }
 }
 
+fn process_sse_line(app: &AppHandle, request_id: &str, raw_line: &str) -> Result<bool, String> {
+    let line = raw_line.trim();
+    if !line.starts_with("data:") {
+        return Ok(false);
+    }
+    let data = line.trim_start_matches("data:").trim();
+    if data == "[DONE]" {
+        let _ = app.emit(
+            "translate:chunk",
+            TranslateChunkEvent {
+                request_id: request_id.to_string(),
+                delta: String::new(),
+                done: true,
+                error: None,
+            },
+        );
+        return Ok(true);
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(data) {
+        if let Some(delta) = parsed
+            .choices
+            .first()
+            .and_then(|c| c.delta.content.clone())
+        {
+            if !delta.is_empty() {
+                let _ = app.emit(
+                    "translate:chunk",
+                    TranslateChunkEvent {
+                        request_id: request_id.to_string(),
+                        delta,
+                        done: false,
+                        error: None,
+                    },
+                );
+            }
+        }
+        return Ok(false);
+    }
+
+    // Surface embedded error objects sent over HTTP 200 SSE streams
+    if let Ok(val) = serde_json::from_str::<Value>(data) {
+        if let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+        {
+            return Err(format!("服务端流式错误: {msg}"));
+        }
+    }
+
+    Ok(false)
+}
+
+/// Byte-buffered SSE line parser: splits on `b'\n'` before UTF-8 decoding so multibyte
+/// CJK/emoji characters spanning TCP chunks are never corrupted into U+FFFD.
 async fn consume_openai_sse(
     app: &AppHandle,
     request_id: &str,
     response: reqwest::Response,
 ) -> Result<(), String> {
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(45), stream.next())
+        .await
+        .map_err(|_| "流式读取超时（45秒无新数据）".to_string())?
+    {
         let bytes = chunk.map_err(|e| format!("读取流失败: {e}"))?;
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        buf.extend_from_slice(&bytes);
 
-        while let Some(line_end) = buffer.find('\n') {
-            let line = buffer[..line_end].trim().to_string();
-            buffer.drain(..=line_end);
-
-            if !line.starts_with("data:") {
-                continue;
-            }
-            let data = line.trim_start_matches("data:").trim();
-            if data == "[DONE]" {
-                let _ = app.emit(
-                    "translate:chunk",
-                    TranslateChunkEvent {
-                        request_id: request_id.to_string(),
-                        delta: String::new(),
-                        done: true,
-                        error: None,
-                    },
-                );
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            if process_sse_line(app, request_id, &line)? {
                 return Ok(());
             }
+        }
+    }
 
-            if let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(data) {
-                if let Some(delta) = parsed
-                    .choices
-                    .first()
-                    .and_then(|c| c.delta.content.clone())
-                {
-                    if !delta.is_empty() {
-                        let _ = app.emit(
-                            "translate:chunk",
-                            TranslateChunkEvent {
-                                request_id: request_id.to_string(),
-                                delta,
-                                done: false,
-                                error: None,
-                            },
-                        );
-                    }
-                }
-            }
+    // Flush any remaining trailing line without '\n'
+    if !buf.is_empty() {
+        let line = String::from_utf8_lossy(&buf);
+        if process_sse_line(app, request_id, &line)? {
+            return Ok(());
         }
     }
 
@@ -179,6 +240,7 @@ async fn translate_local_hunyuan(
     target_lang: &str,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
+    let _flight_guard = state.local_llm.begin_request();
     let port = state.local_llm.ensure_running(app).await?;
     let endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
 
@@ -200,22 +262,26 @@ async fn translate_local_hunyuan(
         )
     };
 
-    let client = Client::new();
-    let response = client
-        .post(&endpoint)
-        .json(&json!({
-            "model": "HY-MT1.5-1.8B",
-            "stream": true,
-            "temperature": 0.7,
-            "top_p": 0.6,
-            "repeat_penalty": 1.05,
-            "messages": [
-                { "role": "user", "content": user_prompt }
-            ]
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("本地混元服务请求失败: {e}"))?;
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        shared_local_client()
+            .post(&endpoint)
+            .json(&json!({
+                "model": "HY-MT1.5-1.8B",
+                "stream": true,
+                "max_tokens": 1536,
+                "temperature": 0.7,
+                "top_p": 0.6,
+                "repeat_penalty": 1.05,
+                "messages": [
+                    { "role": "user", "content": user_prompt }
+                ]
+            }))
+            .send(),
+    )
+    .await
+    .map_err(|_| "本地混元服务响应超时（30秒）".to_string())?
+    .map_err(|e| format!("本地混元服务请求失败: {e}"))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -254,22 +320,25 @@ async fn translate_openai_stream(
         format!("Translate the following text from {source_lang} into {target_lang}:\n\n{text}")
     };
 
-    let client = Client::new();
-    let response = client
-        .post(&endpoint)
-        .bearer_auth(provider.api_key.trim())
-        .json(&json!({
-            "model": provider.model,
-            "stream": true,
-            "temperature": 0.2,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ]
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        shared_http_client()
+            .post(&endpoint)
+            .bearer_auth(provider.api_key.trim())
+            .json(&json!({
+                "model": provider.model,
+                "stream": true,
+                "temperature": 0.2,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_prompt }
+                ]
+            }))
+            .send(),
+    )
+    .await
+    .map_err(|_| "翻译接口连接超时（30秒）".to_string())?
+    .map_err(|e| format!("请求失败: {e}"))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -306,9 +375,9 @@ async fn translate_deepl(
             json!(source_lang.split('-').next().unwrap_or(source_lang).to_uppercase());
     }
 
-    let client = Client::new();
-    let response = client
+    let response = shared_http_client()
         .post(provider.base_url.trim())
+        .timeout(Duration::from_secs(20))
         .header(
             "Authorization",
             format!("DeepL-Auth-Key {}", provider.api_key.trim()),

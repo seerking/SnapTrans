@@ -57,6 +57,24 @@ export async function hideCurrentWindow(): Promise<void> {
   await invoke("hide_main_window");
 }
 
+export async function setAutoHideSuspended(suspended: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_auto_hide_suspended", { suspended });
+}
+
+export async function writeClipboardText(text: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  await invoke("write_clipboard_text", { text });
+}
+
+export async function cancelTranslation(requestId?: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("cancel_translation", { requestId: requestId ?? null });
+}
+
 export async function startScreenshotCapture(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("open_screenshot_overlay");
@@ -260,6 +278,15 @@ export async function subscribeLocalLlmProgress(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<LocalLlmProgressEvent>("local_llm:progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function subscribeLocalLlmStatus(
+  handler: (status: LocalLlmStatus) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<LocalLlmStatus>("local_llm:status", (event) => {
     handler(event.payload);
   });
 }

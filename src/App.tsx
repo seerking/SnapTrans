@@ -5,6 +5,8 @@ import { useAppStore } from "./store/useAppStore";
 import {
   hideCurrentWindow,
   subscribeIncomingText,
+  subscribeLocalLlmProgress,
+  subscribeLocalLlmStatus,
   subscribeSystemError,
   subscribeTranslateChunks,
   subscribeUpdateProgress,
@@ -13,55 +15,72 @@ import {
 export default function App() {
   const {
     activeView,
+    setActiveView,
     init,
     handleChunkEvent,
     translate,
     setUpdateProgress,
     setErrorMessage,
+    setLocalLlmProgress,
+    setLocalLlmStatus,
   } = useAppStore();
 
   useEffect(() => {
     void init();
 
-    let unlistenChunk: (() => void) | undefined;
-    let unlistenIncoming: (() => void) | undefined;
-    let unlistenUpdate: (() => void) | undefined;
-    let unlistenError: (() => void) | undefined;
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
 
-    void subscribeTranslateChunks(handleChunkEvent).then((fn) => {
-      unlistenChunk = fn;
-    });
-    void subscribeIncomingText((text) => {
-      void translate(text);
-    }).then((fn) => {
-      unlistenIncoming = fn;
-    });
-    void subscribeUpdateProgress((progress) => {
-      setUpdateProgress(progress);
-    }).then((fn) => {
-      unlistenUpdate = fn;
-    });
-    void subscribeSystemError((msg) => {
-      setErrorMessage(msg);
-    }).then((fn) => {
-      unlistenError = fn;
-    });
+    const register = (promise: Promise<() => void>) => {
+      void promise.then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisteners.push(fn);
+        }
+      });
+    };
+
+    register(subscribeTranslateChunks(handleChunkEvent));
+    register(
+      subscribeIncomingText((text) => {
+        useAppStore.getState().setActiveView("translator");
+        void translate(text);
+      })
+    );
+    register(subscribeUpdateProgress(setUpdateProgress));
+    register(subscribeSystemError(setErrorMessage));
+    register(subscribeLocalLlmProgress(setLocalLlmProgress));
+    register(subscribeLocalLlmStatus(setLocalLlmStatus));
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        void hideCurrentWindow();
+        if (useAppStore.getState().activeView === "settings") {
+          setActiveView("translator");
+        } else {
+          void hideCurrentWindow();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
 
     return () => {
-      unlistenChunk?.();
-      unlistenIncoming?.();
-      unlistenUpdate?.();
-      unlistenError?.();
+      cancelled = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [init, handleChunkEvent, translate, setUpdateProgress, setErrorMessage]);
+  }, [
+    init,
+    setActiveView,
+    handleChunkEvent,
+    translate,
+    setUpdateProgress,
+    setErrorMessage,
+    setLocalLlmProgress,
+    setLocalLlmStatus,
+  ]);
 
   return (
     <div className="h-screen w-screen p-1.5">

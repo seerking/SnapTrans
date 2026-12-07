@@ -2,21 +2,52 @@ import { create } from "zustand";
 import {
   DEFAULT_CONFIG,
   type AppConfig,
+  type LocalLlmProgressEvent,
+  type LocalLlmStatus,
   type ProviderConfig,
   type TranslateChunkEvent,
   type UpdateInfo,
   type UpdateProgressEvent,
 } from "../types/translator";
 import {
+  cancelTranslation,
   checkUpdate,
+  deleteLocalHunyuanModel,
   downloadAndInstallUpdate,
+  getLocalLlmStatus,
+  installLocalHunyuan,
   loadConfig,
   requestTranslation,
   saveConfig,
   setAlwaysOnTop,
+  setAutoHideSuspended,
+  startLocalHunyuan,
+  stopLocalHunyuan,
 } from "../services/tauri";
 
 export type ActiveView = "translator" | "settings";
+
+export interface HistoryItem {
+  sourceText: string;
+  translatedText: string;
+  targetLang: string;
+}
+
+function isPredominantlyChinese(text: string): boolean {
+  const cleaned = text.replace(/\s+/g, "");
+  if (!cleaned.length) return false;
+  let cjk = 0;
+  for (const ch of cleaned) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf)
+    ) {
+      cjk += 1;
+    }
+  }
+  return cjk / cleaned.length > 0.35;
+}
 
 interface AppState {
   config: AppConfig;
@@ -25,14 +56,24 @@ interface AppState {
   pinned: boolean;
   sourceText: string;
   translatedText: string;
+  effectiveTargetLang: string | null;
+  autoFlippedLabel: string | null;
   isTranslating: boolean;
   errorMessage: string | null;
   activeRequestId: string | null;
+
+  history: HistoryItem[];
+  historyIndex: number;
 
   updateInfo: UpdateInfo | null;
   checkingUpdate: boolean;
   updateProgress: UpdateProgressEvent | null;
   updateError: string | null;
+
+  localLlmStatus: LocalLlmStatus | null;
+  localLlmBusy: boolean;
+  localLlmProgress: LocalLlmProgressEvent | null;
+  localLlmError: string | null;
 
   init: () => Promise<void>;
   setActiveView: (view: ActiveView) => void;
@@ -40,18 +81,29 @@ interface AppState {
   setSourceText: (text: string) => void;
   setSourceLang: (lang: string) => Promise<void>;
   setTargetLang: (lang: string) => Promise<void>;
+  swapLanguages: () => Promise<void>;
   setActiveProvider: (providerId: string) => Promise<void>;
   updateConfig: (partial: Partial<AppConfig>) => Promise<void>;
   upsertProvider: (provider: ProviderConfig) => Promise<void>;
   removeProvider: (providerId: string) => Promise<void>;
   translate: (overrideText?: string) => Promise<void>;
+  stopTranslation: () => Promise<void>;
   handleChunkEvent: (event: TranslateChunkEvent) => void;
   setErrorMessage: (message: string | null) => void;
   clear: () => void;
+  navigateHistory: (delta: -1 | 1) => void;
 
   checkForUpdates: (silent?: boolean) => Promise<void>;
   installUpdate: () => Promise<void>;
   setUpdateProgress: (progress: UpdateProgressEvent | null) => void;
+
+  refreshLocalLlmStatus: () => Promise<void>;
+  installHunyuan: (mirror: "hf_mirror" | "huggingface") => Promise<void>;
+  startHunyuan: () => Promise<void>;
+  stopHunyuan: () => Promise<void>;
+  deleteHunyuan: () => Promise<void>;
+  setLocalLlmProgress: (progress: LocalLlmProgressEvent | null) => void;
+  setLocalLlmStatus: (status: LocalLlmStatus) => void;
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -61,22 +113,37 @@ export const useAppStore = create<AppState>((set, get) => ({
   pinned: false,
   sourceText: "",
   translatedText: "",
+  effectiveTargetLang: null,
+  autoFlippedLabel: null,
   isTranslating: false,
   errorMessage: null,
   activeRequestId: null,
+
+  history: [],
+  historyIndex: -1,
 
   updateInfo: null,
   checkingUpdate: false,
   updateProgress: null,
   updateError: null,
 
+  localLlmStatus: null,
+  localLlmBusy: false,
+  localLlmProgress: null,
+  localLlmError: null,
+
   init: async () => {
     const config = await loadConfig();
     set({ config, configLoaded: true });
+    void get().refreshLocalLlmStatus();
     void get().checkForUpdates(true);
   },
 
-  setActiveView: (view) => set({ activeView: view }),
+  setActiveView: (view) => {
+    set({ activeView: view });
+    const keepVisible = view === "settings" || get().localLlmBusy || Boolean(get().updateProgress);
+    void setAutoHideSuspended(keepVisible);
+  },
 
   togglePinned: async () => {
     const next = !get().pinned;
@@ -88,14 +155,35 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setSourceLang: async (lang) => {
     const next = { ...get().config, sourceLang: lang };
-    set({ config: next });
     await saveConfig(next);
+    set({ config: next });
   },
 
   setTargetLang: async (lang) => {
     const next = { ...get().config, targetLang: lang };
-    set({ config: next });
     await saveConfig(next);
+    set({ config: next });
+    if (get().sourceText.trim()) {
+      void get().translate();
+    }
+  },
+
+  swapLanguages: async () => {
+    const { sourceLang, targetLang } = get().config;
+    const nextSource = targetLang;
+    const nextTarget =
+      sourceLang === "auto"
+        ? targetLang.startsWith("zh")
+          ? "en"
+          : "zh-CN"
+        : sourceLang;
+    const next = {
+      ...get().config,
+      sourceLang: nextSource,
+      targetLang: nextTarget,
+    };
+    await saveConfig(next);
+    set({ config: next });
     if (get().sourceText.trim()) {
       void get().translate();
     }
@@ -103,8 +191,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setActiveProvider: async (providerId) => {
     const next = { ...get().config, activeProviderId: providerId };
-    set({ config: next });
     await saveConfig(next);
+    set({ config: next });
     if (get().sourceText.trim()) {
       void get().translate();
     }
@@ -151,9 +239,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const { sourceLang, targetLang, activeProviderId } = get().config;
 
+    // Smart auto-flip: when source is auto, text is predominantly Chinese, and target is Chinese -> flip to English
+    let resolvedTarget = targetLang;
+    let autoFlippedLabel: string | null = null;
+    if (
+      sourceLang === "auto" &&
+      targetLang.startsWith("zh") &&
+      isPredominantlyChinese(text)
+    ) {
+      resolvedTarget = "en";
+      autoFlippedLabel = "自动: 中 → 英";
+    }
+
     set({
       sourceText: overrideText ?? get().sourceText,
       translatedText: "",
+      effectiveTargetLang: resolvedTarget,
+      autoFlippedLabel,
       isTranslating: true,
       errorMessage: null,
       activeRequestId: requestId,
@@ -164,15 +266,22 @@ export const useAppStore = create<AppState>((set, get) => ({
         requestId,
         text,
         sourceLang,
-        targetLang,
+        targetLang: resolvedTarget,
         providerId: activeProviderId,
       });
     } catch (err) {
+      if (get().activeRequestId !== requestId) return;
       set({
         isTranslating: false,
         errorMessage: err instanceof Error ? err.message : String(err),
       });
     }
+  },
+
+  stopTranslation: async () => {
+    const reqId = get().activeRequestId;
+    set({ isTranslating: false, activeRequestId: null });
+    await cancelTranslation(reqId ?? undefined);
   },
 
   handleChunkEvent: (event) => {
@@ -186,10 +295,35 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
-    set((state) => ({
-      translatedText: state.translatedText + event.delta,
-      isTranslating: !event.done,
-    }));
+    set((state) => {
+      const nextTranslated = state.translatedText + event.delta;
+      let nextHistory = state.history;
+      let nextIndex = state.historyIndex;
+
+      if (event.done && nextTranslated.trim() && state.sourceText.trim()) {
+        const entry: HistoryItem = {
+          sourceText: state.sourceText,
+          translatedText: nextTranslated,
+          targetLang: state.effectiveTargetLang ?? state.config.targetLang,
+        };
+        const deduped = state.history.filter(
+          (h) =>
+            !(
+              h.sourceText === entry.sourceText &&
+              h.targetLang === entry.targetLang
+            )
+        );
+        nextHistory = [...deduped, entry].slice(-30);
+        nextIndex = nextHistory.length - 1;
+      }
+
+      return {
+        translatedText: nextTranslated,
+        isTranslating: !event.done,
+        history: nextHistory,
+        historyIndex: nextIndex,
+      };
+    });
   },
 
   setErrorMessage: (message) =>
@@ -199,14 +333,33 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeView: "translator",
     }),
 
-  clear: () =>
+  clear: () => {
+    const reqId = get().activeRequestId;
+    void cancelTranslation(reqId ?? undefined);
     set({
       sourceText: "",
       translatedText: "",
+      autoFlippedLabel: null,
       errorMessage: null,
       isTranslating: false,
       activeRequestId: null,
-    }),
+    });
+  },
+
+  navigateHistory: (delta) => {
+    const { history, historyIndex } = get();
+    if (!history.length) return;
+    const nextIdx = Math.max(0, Math.min(history.length - 1, historyIndex + delta));
+    const item = history[nextIdx];
+    if (!item) return;
+    set({
+      historyIndex: nextIdx,
+      sourceText: item.sourceText,
+      translatedText: item.translatedText,
+      errorMessage: null,
+      isTranslating: false,
+    });
+  },
 
   checkForUpdates: async (silent = false) => {
     if (get().checkingUpdate) return;
@@ -224,8 +377,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   installUpdate: async () => {
     const info = get().updateInfo;
-    if (!info?.downloadUrl || !info.assetName) return;
-    set({ updateError: null });
+    if (!info?.downloadUrl || !info.assetName || get().updateProgress) return;
+    set({
+      updateError: null,
+      updateProgress: { downloaded: 0, total: 0, percent: 0, status: "downloading" },
+    });
+    void setAutoHideSuspended(true);
     try {
       await downloadAndInstallUpdate(info.downloadUrl, info.assetName);
     } catch (err) {
@@ -233,8 +390,96 @@ export const useAppStore = create<AppState>((set, get) => ({
         updateProgress: null,
         updateError: err instanceof Error ? err.message : String(err),
       });
+      if (get().activeView !== "settings") {
+        void setAutoHideSuspended(false);
+      }
     }
   },
 
   setUpdateProgress: (progress) => set({ updateProgress: progress }),
+
+  refreshLocalLlmStatus: async () => {
+    try {
+      const st = await getLocalLlmStatus();
+      set({ localLlmStatus: st });
+    } catch {
+      // ignore in browser preview
+    }
+  },
+
+  installHunyuan: async (mirror) => {
+    if (get().localLlmBusy) return;
+    set({
+      localLlmBusy: true,
+      localLlmError: null,
+      localLlmProgress: {
+        stage: "runtime",
+        downloaded: 0,
+        total: 0,
+        percent: 0,
+        message: "正在初始化下载...",
+      },
+    });
+    void setAutoHideSuspended(true);
+    try {
+      const st = await installLocalHunyuan(mirror);
+      set({ localLlmStatus: st, localLlmProgress: null, localLlmBusy: false });
+      await get().setActiveProvider("hunyuan-local");
+    } catch (err) {
+      set({
+        localLlmBusy: false,
+        localLlmProgress: null,
+        localLlmError: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (get().activeView !== "settings") {
+        void setAutoHideSuspended(false);
+      }
+    }
+  },
+
+  startHunyuan: async () => {
+    if (get().localLlmBusy) return;
+    set({ localLlmBusy: true, localLlmError: null });
+    try {
+      const st = await startLocalHunyuan();
+      set({ localLlmStatus: st, localLlmBusy: false });
+    } catch (err) {
+      set({
+        localLlmBusy: false,
+        localLlmError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  stopHunyuan: async () => {
+    if (get().localLlmBusy) return;
+    set({ localLlmBusy: true, localLlmError: null });
+    try {
+      const st = await stopLocalHunyuan();
+      set({ localLlmStatus: st, localLlmBusy: false });
+    } catch (err) {
+      set({
+        localLlmBusy: false,
+        localLlmError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  deleteHunyuan: async () => {
+    if (get().localLlmBusy) return;
+    set({ localLlmBusy: true, localLlmError: null });
+    try {
+      const st = await deleteLocalHunyuanModel();
+      set({ localLlmStatus: st, localLlmBusy: false });
+    } catch (err) {
+      set({
+        localLlmBusy: false,
+        localLlmError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  setLocalLlmProgress: (progress) => set({ localLlmProgress: progress }),
+  setLocalLlmStatus: (status) => set({ localLlmStatus: status }),
 }));

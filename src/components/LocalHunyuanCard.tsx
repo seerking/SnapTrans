@@ -8,18 +8,6 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
-import {
-  deleteLocalHunyuanModel,
-  getLocalLlmStatus,
-  installLocalHunyuan,
-  startLocalHunyuan,
-  stopLocalHunyuan,
-  subscribeLocalLlmProgress,
-} from "../services/tauri";
-import type {
-  LocalLlmProgressEvent,
-  LocalLlmStatus,
-} from "../types/translator";
 import { useAppStore } from "../store/useAppStore";
 
 function formatMb(bytes: number): string {
@@ -28,92 +16,35 @@ function formatMb(bytes: number): string {
 }
 
 export function LocalHunyuanCard() {
-  const { config, setActiveProvider } = useAppStore();
-  const [status, setStatus] = useState<LocalLlmStatus | null>(null);
+  const {
+    config,
+    localLlmStatus: status,
+    localLlmBusy: busy,
+    localLlmProgress: progress,
+    localLlmError: error,
+    setActiveProvider,
+    refreshLocalLlmStatus,
+    installHunyuan,
+    startHunyuan,
+    stopHunyuan,
+    deleteHunyuan,
+  } = useAppStore();
+
   const [mirror, setMirror] = useState<"hf_mirror" | "huggingface">("hf_mirror");
-  const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState<LocalLlmProgressEvent | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
-    void getLocalLlmStatus().then(setStatus).catch(() => {});
+    void refreshLocalLlmStatus();
+  }, [refreshLocalLlmStatus]);
 
-    let unlisten: (() => void) | undefined;
-    void subscribeLocalLlmProgress((ev) => {
-      setProgress(ev);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-
-    return () => {
-      unlisten?.();
-    };
-  }, []);
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const timer = window.setTimeout(() => setConfirmDelete(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDelete]);
 
   const ready = Boolean(status?.runtimeInstalled && status?.modelInstalled);
   const isCurrentEngine = config.activeProviderId === "hunyuan-local";
-
-  const handleInstall = async () => {
-    setBusy(true);
-    setError(null);
-    setProgress({
-      stage: "runtime",
-      downloaded: 0,
-      total: 0,
-      percent: 0,
-      message: "正在初始化下载...",
-    });
-    try {
-      const next = await installLocalHunyuan(mirror);
-      setStatus(next);
-      setProgress(null);
-      await setActiveProvider("hunyuan-local");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setProgress(null);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleStart = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const next = await startLocalHunyuan();
-      setStatus(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleStop = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const next = await stopLocalHunyuan();
-      setStatus(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDelete = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const next = await deleteLocalHunyuanModel();
-      setStatus(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <section className="space-y-2.5 rounded-xl border border-teal-200/80 bg-teal-50/40 p-3 dark:border-teal-900/60 dark:bg-teal-950/20">
@@ -126,7 +57,7 @@ export function LocalHunyuanCard() {
             </h2>
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            完全免费离线 · 33 语种 · Q4_K_M 约 1.1 GB · 纯 CPU 可实时吐字
+            免费离线 · 33 语种 · Q4_K_M 约 1.1 GB · 闲置 10 分钟自动释放内存
           </p>
         </div>
 
@@ -167,7 +98,7 @@ export function LocalHunyuanCard() {
           <button
             type="button"
             disabled={busy}
-            onClick={() => void handleInstall()}
+            onClick={() => void installHunyuan(mirror)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-teal-500 to-sky-500 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:opacity-95 disabled:opacity-50"
           >
             {busy ? (
@@ -203,7 +134,7 @@ export function LocalHunyuanCard() {
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handleStop()}
+                onClick={() => void stopHunyuan()}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
               >
                 <Square className="h-3 w-3" />
@@ -213,7 +144,7 @@ export function LocalHunyuanCard() {
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handleStart()}
+                onClick={() => void startHunyuan()}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
               >
                 {busy ? (
@@ -228,12 +159,23 @@ export function LocalHunyuanCard() {
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handleDelete()}
+              onClick={() => {
+                if (!confirmDelete) {
+                  setConfirmDelete(true);
+                } else {
+                  setConfirmDelete(false);
+                  void deleteHunyuan();
+                }
+              }}
               title="删除本地模型释放磁盘空间"
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-rose-500 transition hover:bg-rose-50 disabled:opacity-50 dark:hover:bg-rose-950/40"
+              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition disabled:opacity-50 ${
+                confirmDelete
+                  ? "bg-rose-500 font-medium text-white"
+                  : "text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+              }`}
             >
               <Trash2 className="h-3 w-3" />
-              删除
+              {confirmDelete ? "确认删除?" : "删除"}
             </button>
           </div>
         </div>

@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -7,6 +7,7 @@ use tauri::{
     WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tokio::task::AbortHandle;
 
 use crate::capture::{self, CapturedScreen, OcrRegion};
 use crate::config::{self, AppConfig};
@@ -20,9 +21,11 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub pinned: Mutex<bool>,
     pub captured_screen: Mutex<Option<CapturedScreen>>,
-    pub captured_bmp: Mutex<Option<Vec<u8>>>,
     pub suppress_clipboard_watch: AtomicBool,
+    pub last_clipboard_seq: AtomicU32,
     pub last_shown_ms: AtomicU64,
+    pub auto_hide_suspended: AtomicBool,
+    pub active_translation: Mutex<Option<(String, AbortHandle)>>,
     pub local_llm: LocalLlmManager,
 }
 
@@ -33,6 +36,13 @@ pub struct OverlayActivatePayload {
     pub physical_height: u32,
 }
 
+struct SuppressGuard<'a>(&'a AtomicBool);
+impl Drop for SuppressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -41,14 +51,55 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn show_main_window(app: &AppHandle) {
+    show_main_window_at(app, None);
+}
+
+/// Shows the main window, optionally anchoring near a physical screen point `(x, y)`
+/// while clamping inside the monitor's work area. Respects pinned state (won't jump if pinned & visible).
+pub fn show_main_window_at(app: &AppHandle, anchor: Option<(i32, i32)>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+
+    let pinned = app
+        .try_state::<AppState>()
+        .and_then(|s| s.pinned.lock().ok().map(|p| *p))
+        .unwrap_or(false);
+    let already_visible = window.is_visible().unwrap_or(false);
+
+    if let Some((ax, ay)) = anchor {
+        if !(pinned && already_visible) {
+            if let Ok(win_size) = window.outer_size() {
+                let w = win_size.width as i32;
+                let h = win_size.height as i32;
+                let (mut px, mut py) = (ax + 12, ay + 16);
+
+                if let Some((left, top, right, bottom)) =
+                    capture::get_monitor_work_area_for_point(ax, ay)
+                {
+                    if px + w > right - 8 {
+                        px = (right - w - 8).max(left + 8);
+                    }
+                    if py + h > bottom - 8 {
+                        // Flip above cursor/selection if bottom overflows
+                        py = (ay - h - 16).max(top + 8);
+                    }
+                    px = px.clamp(left + 8, (right - w - 8).max(left + 8));
+                    py = py.clamp(top + 8, (bottom - h - 8).max(top + 8));
+                }
+
+                let _ = window.set_position(PhysicalPosition::new(px, py));
+            }
+        }
+    }
+
     if let Some(state) = app.try_state::<AppState>() {
         state.last_shown_ms.store(now_ms(), Ordering::SeqCst);
     }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
 }
 
 pub fn toggle_main_window(app: &AppHandle) {
@@ -78,7 +129,6 @@ fn ensure_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         .map_err(|e| format!("无法初始化截图遮罩窗: {e}"))
 }
 
-/// Pre-warms the hidden overlay WebView2 window shortly after startup so screenshots open instantaneously.
 pub fn prewarm_overlay_window(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -86,7 +136,6 @@ pub fn prewarm_overlay_window(app: AppHandle) {
     });
 }
 
-/// Hides the pre-warmed overlay window and releases cached screenshot memory immediately.
 pub fn close_overlay_window(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.hide();
@@ -96,13 +145,9 @@ pub fn close_overlay_window(app: &AppHandle) {
         if let Ok(mut guard) = state.captured_screen.lock() {
             *guard = None;
         };
-        if let Ok(mut guard) = state.captured_bmp.lock() {
-            *guard = None;
-        };
     }
 }
 
-/// Captures the full virtual desktop as raw binary BMP, then shows the pre-warmed overlay window.
 pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String> {
     let overlay = ensure_overlay_window(&app)?;
     if overlay.is_visible().unwrap_or(false) {
@@ -121,22 +166,15 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let (captured, bmp_bytes) = tokio::task::spawn_blocking(|| {
-        let screen = capture::capture_virtual_screen()?;
-        let bmp = screen.to_bmp_bytes();
-        Ok::<_, String>((screen, bmp))
-    })
-    .await
-    .map_err(|e| format!("截屏任务异常: {e}"))??;
+    let captured = tokio::task::spawn_blocking(capture::capture_virtual_screen)
+        .await
+        .map_err(|e| format!("截屏任务异常: {e}"))??;
 
     let bounds = captured.bounds;
     {
         let state = app.state::<AppState>();
         if let Ok(mut guard) = state.captured_screen.lock() {
             *guard = Some(captured);
-        };
-        if let Ok(mut guard) = state.captured_bmp.lock() {
-            *guard = Some(bmp_bytes);
         };
     }
 
@@ -155,14 +193,15 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
     Ok(())
 }
 
-/// Zero-base64, zero-JSON binary IPC endpoint returning raw BMP bytes to the overlay window.
+/// Zero-base64, zero-JSON binary IPC endpoint returning raw BMP bytes from single-buffer cache.
 #[tauri::command]
 pub fn get_screenshot_bmp(state: State<'_, AppState>) -> Result<Response, String> {
     let bytes = state
-        .captured_bmp
+        .captured_screen
         .lock()
         .map_err(|e| format!("读取截屏图像失败: {e}"))?
-        .take()
+        .as_ref()
+        .map(|s| s.bmp.clone())
         .ok_or_else(|| "截屏图像缓存为空".to_string())?;
     Ok(Response::new(bytes))
 }
@@ -182,18 +221,24 @@ pub fn save_config(
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> Result<(), String> {
-    let shortcuts_changed = {
+    let prev_shortcuts = {
         let guard = state
             .config
             .lock()
             .map_err(|e| format!("读取配置锁失败: {e}"))?;
-        guard.shortcuts.screenshot != config.shortcuts.screenshot
-            || guard.shortcuts.selection != config.shortcuts.selection
-            || guard.shortcuts.toggle_window != config.shortcuts.toggle_window
+        guard.shortcuts.clone()
     };
 
+    let shortcuts_changed = prev_shortcuts.screenshot != config.shortcuts.screenshot
+        || prev_shortcuts.selection != config.shortcuts.selection
+        || prev_shortcuts.toggle_window != config.shortcuts.toggle_window;
+
     if shortcuts_changed {
-        shortcuts::reload_shortcuts(&app, &config.shortcuts)?;
+        if let Err(err) = shortcuts::reload_shortcuts(&app, &config.shortcuts) {
+            // Rollback to previous shortcuts if new binding fails
+            let _ = shortcuts::reload_shortcuts(&app, &prev_shortcuts);
+            return Err(err);
+        }
     }
 
     config::save_config(&app, &config)?;
@@ -238,10 +283,33 @@ pub fn set_window_pinned(
 }
 
 #[tauri::command]
+pub fn set_auto_hide_suspended(state: State<'_, AppState>, suspended: bool) {
+    state.auto_hide_suspended.store(suspended, Ordering::SeqCst);
+}
+
+#[tauri::command]
 pub fn hide_main_window(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
+}
+
+/// Writes text to clipboard while syncing `last_clipboard_seq` so the clipboard watcher never self-triggers.
+#[tauri::command]
+pub fn write_clipboard_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
+    state.suppress_clipboard_watch.store(true, Ordering::SeqCst);
+    let _guard = SuppressGuard(&state.suppress_clipboard_watch);
+    app.clipboard()
+        .write_text(text)
+        .map_err(|e| format!("写入剪贴板失败: {e}"))?;
+    state
+        .last_clipboard_seq
+        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
@@ -268,9 +336,6 @@ pub async fn capture_and_ocr(app: AppHandle, region: OcrRegion) -> Result<String
 
     let captured = {
         let state = app.state::<AppState>();
-        if let Ok(mut bmp_guard) = state.captured_bmp.lock() {
-            *bmp_guard = None;
-        };
         let mut guard = state
             .captured_screen
             .lock()
@@ -285,6 +350,12 @@ pub async fn capture_and_ocr(app: AppHandle, region: OcrRegion) -> Result<String
         return Err(err);
     };
 
+    // Anchor main window just below the captured selection box
+    let anchor = (
+        captured.bounds.x + region.x,
+        captured.bounds.y + region.y + region.height as i32,
+    );
+
     let ocr_res = tokio::task::spawn_blocking(move || {
         let (cropped, cw, ch) = captured.crop_bgra8(&region)?;
         ocr::recognize_bgra8(&cropped, cw, ch)
@@ -293,7 +364,10 @@ pub async fn capture_and_ocr(app: AppHandle, region: OcrRegion) -> Result<String
     .map_err(|e| format!("OCR 线程异常: {e}"))
     .and_then(|r| r);
 
-    show_main_window(&app);
+    let app_show = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_main_window_at(&app_show, Some(anchor));
+    });
 
     match ocr_res {
         Ok(text) => {
@@ -314,6 +388,7 @@ pub async fn capture_and_ocr(app: AppHandle, region: OcrRegion) -> Result<String
 pub async fn capture_selection_text_inner(
     app: AppHandle,
     from_mouse_hook: bool,
+    anchor: Option<(i32, i32)>,
 ) -> Result<String, String> {
     let state = app.state::<AppState>();
     if state
@@ -322,65 +397,84 @@ pub async fn capture_selection_text_inner(
     {
         return Ok(String::new());
     }
+    let _suppress_guard = SuppressGuard(&state.suppress_clipboard_watch);
 
-    let result = async {
-        if from_mouse_hook {
-            tokio::time::sleep(Duration::from_millis(35)).await;
-        } else {
-            let _ = tokio::task::spawn_blocking(|| capture::wait_for_modifiers_release(200)).await;
-        }
-
-        let previous_text = app.clipboard().read_text().ok();
-        let seq_before = capture::get_clipboard_sequence_number();
-
-        let _ = tokio::task::spawn_blocking(capture::simulate_copy_shortcut).await;
-
-        let mut changed = false;
-        for _ in 0..16 {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            if capture::get_clipboard_sequence_number() != seq_before {
-                changed = true;
-                break;
-            }
-        }
-
-        if !changed {
-            if from_mouse_hook {
-                return Ok(String::new());
-            }
-            return Err("未检测到选中文本，请先划选文字再触发".to_string());
-        }
-
-        let selected = app
-            .clipboard()
-            .read_text()
-            .map_err(|e| format!("读取剪贴板失败: {e}"))?;
-
-        if let Some(prev) = previous_text {
-            let _ = app.clipboard().write_text(prev);
-        }
-
-        if !selected.trim().is_empty() {
-            let app_show = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                show_main_window(&app_show);
-            });
-            let _ = app.emit("snaptrans:incoming-text", selected.clone());
-        }
-
-        Ok(selected)
+    if from_mouse_hook {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    } else {
+        let _ = tokio::task::spawn_blocking(|| capture::wait_for_modifiers_release(200)).await;
     }
-    .await;
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    state.suppress_clipboard_watch.store(false, Ordering::SeqCst);
+    let previous_text = app.clipboard().read_text().ok();
+    let seq_before = capture::get_clipboard_sequence_number();
 
-    result
+    let _ = tokio::task::spawn_blocking(capture::simulate_copy_shortcut).await;
+
+    let mut changed = false;
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if capture::get_clipboard_sequence_number() != seq_before {
+            changed = true;
+            break;
+        }
+    }
+
+    if !changed {
+        if from_mouse_hook {
+            return Ok(String::new());
+        }
+        return Err("未检测到选中文本，请先划选文字再触发".to_string());
+    }
+
+    // Retry briefly in case target app hasn't called CloseClipboard() yet
+    let mut selected = String::new();
+    for _ in 0..3 {
+        if let Ok(txt) = app.clipboard().read_text() {
+            selected = txt;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    if let Some(prev) = previous_text {
+        let _ = app.clipboard().write_text(prev);
+    }
+
+    // Sync final sequence number so clipboard watcher never re-triggers on our restore write
+    state
+        .last_clipboard_seq
+        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+
+    if !selected.trim().is_empty() {
+        let app_show = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            show_main_window_at(&app_show, anchor);
+        });
+        let _ = app.emit("snaptrans:incoming-text", selected.clone());
+    }
+
+    Ok(selected)
 }
 
 #[tauri::command]
 pub async fn capture_selection_text(app: AppHandle) -> Result<String, String> {
-    capture_selection_text_inner(app, false).await
+    capture_selection_text_inner(app, false, None).await
+}
+
+#[tauri::command]
+pub fn cancel_translation(state: State<'_, AppState>, request_id: Option<String>) {
+    if let Ok(mut guard) = state.active_translation.lock() {
+        let should_abort = match (&*guard, &request_id) {
+            (Some((active_id, _)), Some(req_id)) => active_id == req_id,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_abort {
+            if let Some((_, handle)) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -406,10 +500,22 @@ pub async fn translate_text_stream(
             .ok_or_else(|| format!("未找到翻译引擎: {provider_id}"))?
     };
 
-    tauri::async_runtime::spawn(async move {
-        providers::translate_stream(app, provider, request_id, text, source_lang, target_lang)
+    // Abort any previous in-flight translation so old SSE/local-LLM slots are freed immediately
+    if let Ok(mut guard) = state.active_translation.lock() {
+        if let Some((_, old_handle)) = guard.take() {
+            old_handle.abort();
+        }
+    }
+
+    let req_id_clone = request_id.clone();
+    let join_handle = tauri::async_runtime::spawn(async move {
+        providers::translate_stream(app, provider, req_id_clone, text, source_lang, target_lang)
             .await;
     });
+
+    if let Ok(mut guard) = state.active_translation.lock() {
+        *guard = Some((request_id, join_handle.abort_handle()));
+    }
 
     Ok(())
 }

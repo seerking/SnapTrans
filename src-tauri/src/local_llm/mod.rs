@@ -2,35 +2,115 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::{AsyncWriteExt, BufWriter};
+
+use crate::providers::{shared_http_client, shared_local_client};
 
 const MODEL_FILENAME: &str = "HY-MT1.5-1.8B-Q4_K_M.gguf";
+const MODEL_MIN_VALID_BYTES: u64 = 500_000_000;
 const MODEL_URL_HF_MIRROR: &str =
     "https://hf-mirror.com/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q4_K_M.gguf";
 const MODEL_URL_HUGGINGFACE: &str =
     "https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q4_K_M.gguf";
 const LLAMA_CPP_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
+const IDLE_SHUTDOWN_MS: u64 = 10 * 60 * 1000; // 10 minutes
 
 pub struct LocalLlmManager {
     process: Mutex<Option<RunningServer>>,
+    start_mutex: tokio::sync::Mutex<()>,
+    download_in_progress: AtomicBool,
+    in_flight: AtomicUsize,
+    last_used_ms: AtomicU64,
 }
 
 struct RunningServer {
     child: Child,
     port: u16,
+    #[cfg(target_os = "windows")]
+    _job: Option<WinJobGuard>,
+}
+
+#[cfg(target_os = "windows")]
+struct WinJobGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for WinJobGuard {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for WinJobGuard {}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinJobGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_kill_on_close_job(child: &Child) -> Option<WinJobGuard> {
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_err()
+        {
+            let _ = windows::Win32::Foundation::CloseHandle(job);
+            return None;
+        }
+
+        let proc_handle = HANDLE(child.as_raw_handle());
+        if AssignProcessToJobObject(job, proc_handle).is_err() {
+            let _ = windows::Win32::Foundation::CloseHandle(job);
+            return None;
+        }
+
+        Some(WinJobGuard(job))
+    }
+}
+
+pub struct InFlightGuard<'a>(&'a LocalLlmManager);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.0.touch_used();
+    }
 }
 
 impl Default for LocalLlmManager {
     fn default() -> Self {
         Self {
             process: Mutex::new(None),
+            start_mutex: tokio::sync::Mutex::new(()),
+            download_in_progress: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            last_used_ms: AtomicU64::new(0),
         }
     }
 }
@@ -67,6 +147,13 @@ struct GitHubReleaseAsset {
     browser_download_url: String,
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -100,6 +187,20 @@ fn model_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(models_dir(app)?.join(MODEL_FILENAME))
 }
 
+fn is_valid_gguf(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < MODEL_MIN_VALID_BYTES {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
 fn emit_progress(app: &AppHandle, stage: &str, downloaded: u64, total: u64, message: &str) {
     let percent = if total > 0 {
         ((downloaded * 100) / total).min(100) as u8
@@ -118,7 +219,8 @@ fn emit_progress(app: &AppHandle, stage: &str, downloaded: u64, total: u64, mess
     );
 }
 
-async fn download_file_with_progress(
+/// Async streaming downloader with HTTP Range resume support and strict byte-length verification.
+async fn download_file_with_resume(
     app: &AppHandle,
     client: &Client,
     url: &str,
@@ -127,29 +229,66 @@ async fn download_file_with_progress(
     label: &str,
 ) -> Result<(), String> {
     let part_path = dest_path.with_extension("part");
+    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
 
-    let resp = client
-        .get(url)
+    let mut req = client.get(url);
+    if existing_len > 0 {
+        req = req.header("Range", format!("bytes={existing_len}-"));
+    }
+
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("下载 {label} 失败: {e}"))?;
 
-    if !resp.status().is_success() {
-        return Err(format!("下载 {label} 返回错误状态码: {}", resp.status()));
+    let status = resp.status();
+    if !status.is_success() && status.as_u16() != 206 {
+        return Err(format!("下载 {label} 返回错误状态码: {status}"));
     }
 
-    let total = resp.content_length().unwrap_or(0);
-    emit_progress(app, stage, 0, total, &format!("正在下载 {label}..."));
+    let resuming = status.as_u16() == 206 && existing_len > 0;
+    let remaining = resp.content_length().unwrap_or(0);
+    let total = if remaining > 0 {
+        if resuming {
+            existing_len + remaining
+        } else {
+            remaining
+        }
+    } else {
+        0
+    };
 
-    let mut file =
-        File::create(&part_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
+    let file = if resuming {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&part_path)
+            .await
+            .map_err(|e| format!("打开断点续传文件失败: {e}"))?
+    } else {
+        tokio::fs::File::create(&part_path)
+            .await
+            .map_err(|e| format!("创建临时文件失败: {e}"))?
+    };
+
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
     let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_percent: u8 = 0;
+    let mut downloaded: u64 = if resuming { existing_len } else { 0 };
+    let mut last_percent: u8 = if total > 0 {
+        ((downloaded * 100) / total).min(100) as u8
+    } else {
+        0
+    };
 
-    while let Some(chunk) = stream.next().await {
+    emit_progress(app, stage, downloaded, total, &format!("正在下载 {label}..."));
+
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+        .await
+        .map_err(|_| format!("下载 {label} 超时（60秒无数据），重新点击可断点续传"))?
+    {
         let bytes = chunk.map_err(|e| format!("读取 {label} 数据流失败: {e}"))?;
-        file.write_all(&bytes)
+        writer
+            .write_all(&bytes)
+            .await
             .map_err(|e| format!("写入 {label} 失败: {e}"))?;
         downloaded += bytes.len() as u64;
 
@@ -159,14 +298,23 @@ async fn download_file_with_progress(
             0
         };
 
-        if percent != last_percent || downloaded == total {
+        if percent != last_percent || (total > 0 && downloaded == total) {
             last_percent = percent;
             emit_progress(app, stage, downloaded, total, &format!("正在下载 {label}..."));
         }
     }
 
-    file.flush().map_err(|e| format!("刷新文件失败: {e}"))?;
-    drop(file);
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("刷新文件失败: {e}"))?;
+    drop(writer);
+
+    if total > 0 && downloaded < total {
+        return Err(format!(
+            "{label} 下载中断（{downloaded}/{total} 字节），再次点击可断点续传"
+        ));
+    }
 
     if dest_path.exists() {
         let _ = fs::remove_file(dest_path);
@@ -218,6 +366,7 @@ fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> Result<(), String>
 async fn find_llama_windows_cpu_zip(client: &Client) -> Result<String, String> {
     let releases: Vec<GitHubReleaseItem> = client
         .get(LLAMA_CPP_RELEASES_API)
+        .timeout(Duration::from_secs(20))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -239,13 +388,29 @@ async fn find_llama_windows_cpu_zip(client: &Client) -> Result<String, String> {
     Err("未在 llama.cpp Releases 中找到 Windows x64 CPU 推理引擎包".into())
 }
 
+struct DownloadFlagGuard<'a>(&'a AtomicBool);
+impl Drop for DownloadFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl LocalLlmManager {
+    pub fn touch_used(&self) {
+        self.last_used_ms.store(now_ms(), Ordering::SeqCst);
+    }
+
+    pub fn begin_request(&self) -> InFlightGuard<'_> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.touch_used();
+        InFlightGuard(self)
+    }
+
     pub fn status(&self, app: &AppHandle) -> Result<LocalLlmStatus, String> {
         let exe_ok = server_exe_path(app)?.exists();
         let model_path = model_file_path(app)?;
-        let model_meta = fs::metadata(&model_path).ok();
-        let model_ok = model_meta.as_ref().map(|m| m.len() > 10_000_000).unwrap_or(false);
-        let model_size_bytes = model_meta.map(|m| m.len()).unwrap_or(0);
+        let model_ok = is_valid_gguf(&model_path);
+        let model_size_bytes = fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0);
 
         let mut guard = self
             .process
@@ -277,29 +442,56 @@ impl LocalLlmManager {
         })
     }
 
+    /// Stops `llama-server` without holding the mutex across blocking `wait()`.
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.process.lock() {
-            if let Some(mut srv) = guard.take() {
-                let _ = srv.child.kill();
-                let _ = srv.child.wait();
+        let taken = self.process.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut srv) = taken {
+            let _ = srv.child.kill();
+            let _ = srv.child.wait();
+        }
+    }
+
+    /// Stops the server automatically if idle for longer than `IDLE_SHUTDOWN_MS`.
+    pub fn stop_if_idle(&self, app: &AppHandle) {
+        if self.in_flight.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let last = self.last_used_ms.load(Ordering::SeqCst);
+        if last == 0 || now_ms().saturating_sub(last) < IDLE_SHUTDOWN_MS {
+            return;
+        }
+        let is_running = self.process.lock().map(|g| g.is_some()).unwrap_or(false);
+        if is_running {
+            self.stop();
+            if let Ok(st) = self.status(app) {
+                let _ = app.emit("local_llm:status", st);
             }
         }
     }
 
-    pub async fn install_hunyuan(&self, app: &AppHandle, mirror: &str) -> Result<LocalLlmStatus, String> {
-        let client = Client::builder()
-            .user_agent(format!("SnapTrans/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    pub async fn install_hunyuan(
+        &self,
+        app: &AppHandle,
+        mirror: &str,
+    ) -> Result<LocalLlmStatus, String> {
+        if self
+            .download_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("离线模型正在下载中，请勿重复点击".into());
+        }
+        let _dl_guard = DownloadFlagGuard(&self.download_in_progress);
+        let client = shared_http_client();
 
         let exe_path = server_exe_path(app)?;
         if !exe_path.exists() {
             emit_progress(app, "runtime", 0, 0, "正在获取 llama.cpp 推理引擎地址...");
-            let zip_url = find_llama_windows_cpu_zip(&client).await?;
+            let zip_url = find_llama_windows_cpu_zip(client).await?;
             let zip_path = runtime_dir(app)?.join("llama-win-cpu-x64.zip");
-            download_file_with_progress(
+            download_file_with_resume(
                 app,
-                &client,
+                client,
                 &zip_url,
                 &zip_path,
                 "runtime",
@@ -317,28 +509,31 @@ impl LocalLlmManager {
         }
 
         let model_path = model_file_path(app)?;
-        let model_ready = fs::metadata(&model_path)
-            .map(|m| m.len() > 10_000_000)
-            .unwrap_or(false);
-
-        if !model_ready {
+        if !is_valid_gguf(&model_path) {
             let model_url = match mirror {
                 "huggingface" => MODEL_URL_HUGGINGFACE,
                 _ => MODEL_URL_HF_MIRROR,
             };
-            download_file_with_progress(
+            download_file_with_resume(
                 app,
-                &client,
+                client,
                 model_url,
                 &model_path,
                 "model",
                 "混元 HY-MT1.5-1.8B (Q4_K_M)",
             )
             .await?;
+
+            if !is_valid_gguf(&model_path) {
+                let _ = fs::remove_file(&model_path);
+                return Err("下载的模型文件校验失败（非有效 GGUF），请重试".into());
+            }
         }
 
         emit_progress(app, "done", 100, 100, "离线模型准备就绪");
-        self.status(app)
+        let st = self.status(app)?;
+        let _ = app.emit("local_llm:status", st.clone());
+        Ok(st)
     }
 
     pub fn delete_model(&self, app: &AppHandle) -> Result<LocalLlmStatus, String> {
@@ -351,11 +546,15 @@ impl LocalLlmManager {
         if part_path.exists() {
             let _ = fs::remove_file(part_path);
         }
-        self.status(app)
+        let st = self.status(app)?;
+        let _ = app.emit("local_llm:status", st.clone());
+        Ok(st)
     }
 
-    /// Ensures the local `llama-server` process is running and healthy, returning its localhost port.
+    /// Single-flight startup: serializes cold starts, attaches Windows Job Object,
+    /// and only publishes the server handle once `/health` returns 200 OK.
     pub async fn ensure_running(&self, app: &AppHandle) -> Result<u16, String> {
+        // Fast path if already running
         {
             let mut guard = self
                 .process
@@ -363,6 +562,25 @@ impl LocalLlmManager {
                 .map_err(|e| format!("读取本地推理进程锁失败: {e}"))?;
             if let Some(srv) = guard.as_mut() {
                 if matches!(srv.child.try_wait(), Ok(None)) {
+                    self.touch_used();
+                    return Ok(srv.port);
+                }
+                *guard = None;
+            }
+        }
+
+        // Single-flight lock prevents duplicate concurrent spawns
+        let _start_guard = self.start_mutex.lock().await;
+
+        // Double-check after acquiring start_mutex
+        {
+            let mut guard = self
+                .process
+                .lock()
+                .map_err(|e| format!("读取本地推理进程锁失败: {e}"))?;
+            if let Some(srv) = guard.as_mut() {
+                if matches!(srv.child.try_wait(), Ok(None)) {
+                    self.touch_used();
                     return Ok(srv.port);
                 }
                 *guard = None;
@@ -371,8 +589,8 @@ impl LocalLlmManager {
 
         let exe = server_exe_path(app)?;
         let model = model_file_path(app)?;
-        if !exe.exists() || !model.exists() {
-            return Err("尚未安装混元离线模型，请先在「设置 → 混元离线模型」一键下载".into());
+        if !exe.exists() || !is_valid_gguf(&model) {
+            return Err("尚未安装混元离线模型，请先在「设置 → 离线与更新」一键下载".into());
         }
 
         let port = TcpListener::bind("127.0.0.1:0")
@@ -389,7 +607,9 @@ impl LocalLlmManager {
             "--port",
             &port.to_string(),
             "-c",
-            "2048",
+            "4096",
+            "-np",
+            "1",
             "--no-webui",
         ])
         .stdin(Stdio::null())
@@ -403,31 +623,60 @@ impl LocalLlmManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动本地 llama-server 失败: {e}"))?;
+
+        #[cfg(target_os = "windows")]
+        let job = attach_kill_on_close_job(&child);
+
+        // Poll /health with no_proxy client and fail-fast if child exits early
+        let health_url = format!("http://127.0.0.1:{port}/health");
+        let mut ready = false;
+        for _ in 0..100 {
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                return Err(format!(
+                    "本地混元推理进程异常退出 ({exit_status})，请检查内存是否充足或模型是否完整"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok(resp) = shared_local_client()
+                .get(&health_url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("本地混元推理服务启动超时，请检查内存是否充足".into());
+        }
 
         {
             let mut guard = self
                 .process
                 .lock()
                 .map_err(|e| format!("写入本地推理进程锁失败: {e}"))?;
-            *guard = Some(RunningServer { child, port });
+            *guard = Some(RunningServer {
+                child,
+                port,
+                #[cfg(target_os = "windows")]
+                _job: job,
+            });
         }
 
-        // Wait for llama-server /health to report ready (max 25s)
-        let client = Client::new();
-        let health_url = format!("http://127.0.0.1:{port}/health");
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if let Ok(resp) = client.get(&health_url).send().await {
-                if resp.status().is_success() {
-                    return Ok(port);
-                }
-            }
+        self.touch_used();
+        if let Ok(st) = self.status(app) {
+            let _ = app.emit("local_llm:status", st);
         }
 
-        self.stop();
-        Err("本地混元推理服务启动超时，请检查内存是否充足".into())
+        Ok(port)
     }
 }
