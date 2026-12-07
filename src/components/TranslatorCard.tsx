@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeftRight,
   Camera,
@@ -6,13 +6,19 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  CornerDownLeft,
   Cpu,
   Eraser,
+  History,
   Pin,
   PinOff,
+  Search,
   Settings,
   Sparkles,
   Square,
+  Trash2,
+  Volume2,
+  VolumeX,
   WrapText,
   X,
 } from "lucide-react";
@@ -20,9 +26,26 @@ import { useAppStore } from "../store/useAppStore";
 import { LANGUAGES } from "../types/translator";
 import {
   hideCurrentWindow,
+  pasteTextToActiveWindow,
   startScreenshotCapture,
   writeClipboardText,
 } from "../services/tauri";
+
+function guessSpeechLang(text: string, hint?: string | null): string {
+  if (/[\u4e00-\u9fff]/.test(text)) return "zh-CN";
+  if (/[\u3040-\u30ff]/.test(text)) return "ja-JP";
+  if (/[\uac00-\ud7af]/.test(text)) return "ko-KR";
+  if (hint && hint !== "auto") {
+    if (hint === "en") return "en-US";
+    if (hint === "ja") return "ja-JP";
+    if (hint === "ko") return "ko-KR";
+    if (hint === "fr") return "fr-FR";
+    if (hint === "de") return "de-DE";
+    if (hint === "es") return "es-ES";
+    return hint;
+  }
+  return "en-US";
+}
 
 export function TranslatorCard() {
   const {
@@ -30,6 +53,7 @@ export function TranslatorCard() {
     pinned,
     sourceText,
     translatedText,
+    effectiveTargetLang,
     autoFlippedLabel,
     isTranslating,
     errorMessage,
@@ -49,10 +73,38 @@ export function TranslatorCard() {
     setErrorMessage,
     clear,
     navigateHistory,
+    selectHistoryItem,
+    clearHistory,
   } = useAppStore();
 
   const [copiedTarget, setCopiedTarget] = useState(false);
   const [copiedSource, setCopiedSource] = useState(false);
+  const [speakingSide, setSpeakingSide] = useState<"source" | "target" | null>(
+    null
+  );
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyQuery, setHistoryQuery] = useState("");
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  const filteredHistory = useMemo(() => {
+    const q = historyQuery.trim().toLowerCase();
+    return history
+      .map((item, idx) => ({ item, idx }))
+      .reverse()
+      .filter(
+        ({ item }) =>
+          !q ||
+          item.sourceText.toLowerCase().includes(q) ||
+          item.translatedText.toLowerCase().includes(q)
+      );
+  }, [history, historyQuery]);
 
   const activeProvider = config.providers.find(
     (p) => p.id === config.activeProviderId
@@ -66,11 +118,34 @@ export function TranslatorCard() {
     activeProvider.kind !== "local_hunyuan" &&
     !activeProvider.apiKey.trim();
 
+  const handleSpeak = (side: "source" | "target", text: string, langHint?: string | null) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    if (speakingSide === side) {
+      window.speechSynthesis.cancel();
+      setSpeakingSide(null);
+      return;
+    }
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(trimmed);
+    utter.lang = guessSpeechLang(trimmed, langHint);
+    utter.onend = () => setSpeakingSide(null);
+    utter.onerror = () => setSpeakingSide(null);
+    setSpeakingSide(side);
+    window.speechSynthesis.speak(utter);
+  };
+
   const handleCopyTarget = async () => {
     if (!translatedText) return;
     await writeClipboardText(translatedText);
     setCopiedTarget(true);
     window.setTimeout(() => setCopiedTarget(false), 1500);
+  };
+
+  const handlePasteBack = async () => {
+    if (!translatedText) return;
+    await pasteTextToActiveWindow(translatedText);
   };
 
   const handleCopySource = async () => {
@@ -136,6 +211,18 @@ export function TranslatorCard() {
                 className="p-1 text-slate-500 transition hover:text-slate-800 disabled:opacity-30 dark:text-slate-400 dark:hover:text-slate-100"
               >
                 <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryOpen((v) => !v)}
+                title={`搜索历史记录 (${history.length})`}
+                className={`p-1 transition ${
+                  historyOpen
+                    ? "text-sky-600 dark:text-sky-400"
+                    : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100"
+                }`}
+              >
+                <History className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
@@ -241,6 +328,66 @@ export function TranslatorCard() {
         </select>
       </div>
 
+      {/* Collapsible Searchable History Drawer */}
+      {historyOpen && history.length > 0 && (
+        <div className="border-b border-slate-200/80 bg-slate-50/90 px-3.5 py-2 text-xs dark:border-slate-800 dark:bg-slate-800/50">
+          <div className="mb-1.5 flex items-center gap-1.5">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-2 h-3 w-3 -translate-y-1/2 text-slate-400" />
+              <input
+                value={historyQuery}
+                onChange={(e) => setHistoryQuery(e.target.value)}
+                placeholder={`搜索 ${history.length} 条历史翻译...`}
+                className="w-full rounded-lg border border-slate-200 bg-white py-1 pr-2 pl-6 text-[11px] outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                clearHistory();
+                setHistoryOpen(false);
+                setHistoryQuery("");
+              }}
+              title="清空全部历史"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-rose-500 transition hover:bg-rose-50 dark:hover:bg-rose-950/40"
+            >
+              <Trash2 className="h-3 w-3" />
+              清空
+            </button>
+          </div>
+          <div className="max-h-36 space-y-1 overflow-y-auto">
+            {filteredHistory.length === 0 ? (
+              <p className="py-2 text-center text-[11px] text-slate-400">
+                无匹配记录
+              </p>
+            ) : (
+              filteredHistory.map(({ item, idx }) => (
+                <button
+                  key={`${idx}-${item.sourceText.slice(0, 16)}`}
+                  type="button"
+                  onClick={() => {
+                    selectHistoryItem(idx);
+                    setHistoryOpen(false);
+                  }}
+                  className={`block w-full rounded-lg border px-2 py-1.5 text-left transition ${
+                    idx === historyIndex
+                      ? "border-sky-300 bg-sky-50/70 dark:border-sky-700 dark:bg-sky-950/40"
+                      : "border-transparent bg-white/80 hover:border-slate-200 dark:bg-slate-900/60 dark:hover:border-slate-700"
+                  }`}
+                >
+                  <p className="truncate text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                    {item.sourceText}
+                  </p>
+                  <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                    {item.translatedText}
+                  </p>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
       <main className="flex flex-1 flex-col gap-2.5 overflow-y-auto p-3.5">
         {/* Source Text Area */}
@@ -257,6 +404,23 @@ export function TranslatorCard() {
             <div className="flex items-center gap-1">
               {sourceText && (
                 <>
+                  <button
+                    type="button"
+                    onClick={() => handleSpeak("source", sourceText, config.sourceLang)}
+                    title={speakingSide === "source" ? "停止朗读" : "朗读原文"}
+                    className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition ${
+                      speakingSide === "source"
+                        ? "bg-sky-100 text-sky-600 dark:bg-sky-500/20 dark:text-sky-300"
+                        : "text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
+                    }`}
+                  >
+                    {speakingSide === "source" ? (
+                      <VolumeX className="h-3 w-3" />
+                    ) : (
+                      <Volume2 className="h-3 w-3" />
+                    )}
+                    朗读
+                  </button>
                   <button
                     type="button"
                     onClick={handleMergeLines}
@@ -326,7 +490,7 @@ export function TranslatorCard() {
 
         {/* Translated Result Area */}
         <section className="flex flex-1 flex-col rounded-xl border border-sky-200/70 bg-gradient-to-b from-sky-50/50 to-white p-3 dark:border-sky-900/60 dark:from-sky-950/30 dark:to-slate-900/40">
-          <div className="mb-1.5 flex items-center justify-between">
+          <div className="mb-1.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold text-sky-700 dark:text-sky-400">
                 译文
@@ -337,24 +501,62 @@ export function TranslatorCard() {
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              disabled={!translatedText}
-              onClick={() => void handleCopyTarget()}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-500 transition hover:bg-sky-100/70 hover:text-sky-700 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-300"
-            >
-              {copiedTarget ? (
-                <>
-                  <Check className="h-3.5 w-3.5 text-emerald-500" />
-                  已复制
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" />
-                  复制
-                </>
-              )}
-            </button>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={!translatedText}
+                onClick={() =>
+                  handleSpeak(
+                    "target",
+                    translatedText,
+                    effectiveTargetLang ?? config.targetLang
+                  )
+                }
+                title={speakingSide === "target" ? "停止朗读" : "朗读译文"}
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs transition disabled:opacity-40 ${
+                  speakingSide === "target"
+                    ? "bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300"
+                    : "text-slate-500 hover:bg-sky-100/70 hover:text-sky-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-300"
+                }`}
+              >
+                {speakingSide === "target" ? (
+                  <VolumeX className="h-3.5 w-3.5" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={!translatedText}
+                onClick={() => void handlePasteBack()}
+                title="隐藏窗口并自动粘贴回原应用 (Ctrl+V)"
+                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-500 transition hover:bg-teal-100/70 hover:text-teal-700 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-teal-300"
+              >
+                <CornerDownLeft className="h-3.5 w-3.5" />
+                回填
+              </button>
+
+              <button
+                type="button"
+                disabled={!translatedText}
+                onClick={() => void handleCopyTarget()}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-500 transition hover:bg-sky-100/70 hover:text-sky-700 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-300"
+              >
+                {copiedTarget ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                    已复制
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    复制
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
           {errorMessage ? (

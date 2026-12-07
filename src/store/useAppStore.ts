@@ -39,6 +39,40 @@ export interface HistoryItem {
   targetLang: string;
 }
 
+const HISTORY_STORAGE_KEY = "snaptrans_history_v1";
+const MAX_HISTORY_ITEMS = 100;
+
+function loadPersistedHistory(): HistoryItem[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (x): x is HistoryItem =>
+          x &&
+          typeof x.sourceText === "string" &&
+          typeof x.translatedText === "string" &&
+          typeof x.targetLang === "string"
+      )
+      .slice(-MAX_HISTORY_ITEMS);
+  } catch {
+    return [];
+  }
+}
+
+function persistHistory(items: HistoryItem[]): void {
+  try {
+    localStorage.setItem(
+      HISTORY_STORAGE_KEY,
+      JSON.stringify(items.slice(-MAX_HISTORY_ITEMS))
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
 function isPredominantlyChinese(text: string): boolean {
   const cleaned = text.replace(/\s+/g, "");
   if (!cleaned.length) return false;
@@ -87,6 +121,7 @@ interface AppState {
   rapidOcrError: string | null;
 
   init: () => Promise<void>;
+  syncConfig: (config: AppConfig) => void;
   setActiveView: (view: ActiveView) => void;
   togglePinned: () => Promise<void>;
   setSourceText: (text: string) => void;
@@ -103,6 +138,8 @@ interface AppState {
   setErrorMessage: (message: string | null) => void;
   clear: () => void;
   navigateHistory: (delta: -1 | 1) => void;
+  selectHistoryItem: (index: number) => void;
+  clearHistory: () => void;
 
   checkForUpdates: (silent?: boolean) => Promise<void>;
   installUpdate: () => Promise<void>;
@@ -124,6 +161,8 @@ interface AppState {
   setRapidOcrStatus: (status: RapidOcrStatus) => void;
 }
 
+const initialHistory = loadPersistedHistory();
+
 export const useAppStore = create<AppState>((set, get) => ({
   config: DEFAULT_CONFIG,
   configLoaded: false,
@@ -137,8 +176,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   errorMessage: null,
   activeRequestId: null,
 
-  history: [],
-  historyIndex: -1,
+  history: initialHistory,
+  historyIndex: initialHistory.length - 1,
 
   updateInfo: null,
   checkingUpdate: false,
@@ -162,6 +201,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     void get().refreshRapidOcrStatus();
     void get().checkForUpdates(true);
   },
+
+  syncConfig: (config) => set({ config }),
 
   setActiveView: (view) => {
     set({ activeView: view });
@@ -342,8 +383,9 @@ export const useAppStore = create<AppState>((set, get) => ({
               h.targetLang === entry.targetLang
             )
         );
-        nextHistory = [...deduped, entry].slice(-30);
+        nextHistory = [...deduped, entry].slice(-MAX_HISTORY_ITEMS);
         nextIndex = nextHistory.length - 1;
+        persistHistory(nextHistory);
       }
 
       return {
@@ -381,16 +423,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   navigateHistory: (delta) => {
-    const { history, historyIndex, activeRequestId } = get();
+    const { history, historyIndex } = get();
     if (!history.length) return;
     const nextIdx = Math.max(0, Math.min(history.length - 1, historyIndex + delta));
-    const item = history[nextIdx];
+    get().selectHistoryItem(nextIdx);
+  },
+
+  selectHistoryItem: (index) => {
+    const { history, activeRequestId } = get();
+    const item = history[index];
     if (!item) return;
     if (activeRequestId) {
       void cancelTranslation(activeRequestId);
     }
     set({
-      historyIndex: nextIdx,
+      historyIndex: index,
       sourceText: item.sourceText,
       translatedText: item.translatedText,
       autoFlippedLabel: null,
@@ -398,6 +445,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       errorMessage: null,
       isTranslating: false,
     });
+  },
+
+  clearHistory: () => {
+    persistHistory([]);
+    set({ history: [], historyIndex: -1 });
   },
 
   checkForUpdates: async (silent = false) => {

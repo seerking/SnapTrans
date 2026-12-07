@@ -47,7 +47,13 @@ pub fn reload_shortcuts(app: &AppHandle, shortcuts: &ShortcutConfig) -> Result<(
             if event.state == ShortcutState::Pressed {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = commands::capture_selection_text(handle).await;
+                    if let Err(err) = commands::capture_selection_text(handle.clone()).await {
+                        let show_handle = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            commands::show_main_window(&show_handle);
+                        });
+                        let _ = tauri::Emitter::emit(&handle, "snaptrans:error", err);
+                    }
                 });
             }
         })

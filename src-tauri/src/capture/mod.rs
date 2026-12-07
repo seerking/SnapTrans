@@ -321,6 +321,38 @@ pub fn simulate_copy_shortcut() {
 #[cfg(not(target_os = "windows"))]
 pub fn simulate_copy_shortcut() {}
 
+/// Injects a clean Ctrl+V keypress into the active foreground application.
+#[cfg(target_os = "windows")]
+pub fn simulate_paste_shortcut() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
+    };
+
+    let make_key = |vk, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+
+    let inputs = [
+        make_key(VK_CONTROL, Default::default()),
+        make_key(VK_V, Default::default()),
+        make_key(VK_V, KEYEVENTF_KEYUP),
+        make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn simulate_paste_shortcut() {}
+
 /// Returns true if the current foreground window belongs to SnapTrans itself.
 #[cfg(target_os = "windows")]
 pub fn is_foreground_our_process() -> bool {

@@ -231,6 +231,20 @@ pub fn hide_trigger_badge(app: &AppHandle) {
     });
 }
 
+/// Closes the hidden trigger WebView2 when leaving Badge mode to save ~80 MB RAM.
+pub fn destroy_trigger_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.trigger_visible.store(false, Ordering::SeqCst);
+    }
+    mouse_hook::set_trigger_visible_flag(false);
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_clone.get_webview_window("trigger") {
+            let _ = win.close();
+        }
+    });
+}
+
 /// Shows the 36x36 floating icon near `(x, y)` without stealing focus from the user's active app.
 pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
     let state = app.state::<AppState>();
@@ -497,6 +511,8 @@ pub fn save_config(
 
     let hook_enabled =
         config.mouse_selection_translate && config.selection_mode != SelectionMode::ShortcutOnly;
+    let badge_enabled =
+        config.mouse_selection_translate && config.selection_mode == SelectionMode::Badge;
     let next_clip_watch = config.clipboard_watch;
 
     config::save_config(&app, &config)?;
@@ -508,7 +524,12 @@ pub fn save_config(
         *guard = config;
     }
 
-    mouse_hook::set_mouse_hook_enabled(app, hook_enabled);
+    mouse_hook::set_mouse_hook_enabled(app.clone(), hook_enabled);
+    if badge_enabled {
+        prewarm_trigger_window(app);
+    } else {
+        destroy_trigger_window(&app);
+    }
     if !prev_clip_watch && next_clip_watch {
         state.clipboard_watch_notify.notify_one();
     }
@@ -580,6 +601,37 @@ pub fn write_clipboard_text(
     Ok(())
 }
 
+/// Copies translated text, hides main window to return focus to previous app, and injects Ctrl+V.
+#[tauri::command]
+pub async fn paste_text_to_active_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    state.suppress_clipboard_watch.store(true, Ordering::SeqCst);
+    let _guard = SuppressGuard(&state.suppress_clipboard_watch);
+    app.clipboard()
+        .write_text(text)
+        .map_err(|e| format!("写入剪贴板失败: {e}"))?;
+    state
+        .last_clipboard_seq
+        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+
+    let app_hide = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_hide.get_webview_window("main") {
+            let _ = window.hide();
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    let _ = tokio::task::spawn_blocking(capture::simulate_paste_shortcut).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn close_screenshot_overlay(app: AppHandle) {
     close_overlay_window(&app);
@@ -596,7 +648,11 @@ pub async fn open_screenshot_overlay(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn capture_and_ocr(app: AppHandle, region: OcrRegion) -> Result<String, String> {
+pub async fn capture_and_ocr(
+    app: AppHandle,
+    region: OcrRegion,
+    copy_only: Option<bool>,
+) -> Result<String, String> {
     if let Some(state) = app.try_state::<AppState>() {
         state.overlay_visible.store(false, Ordering::SeqCst);
     }
@@ -661,6 +717,21 @@ pub async fn capture_and_ocr(app: AppHandle, region: OcrRegion) -> Result<String
     .await
     .map_err(|e| format!("OCR 线程异常: {e}"))
     .and_then(|r| r);
+
+    if copy_only.unwrap_or(false) {
+        if let Ok(ref text) = ocr_res {
+            if !text.trim().is_empty() {
+                let state = app.state::<AppState>();
+                state.suppress_clipboard_watch.store(true, Ordering::SeqCst);
+                let _guard = SuppressGuard(&state.suppress_clipboard_watch);
+                let _ = app.clipboard().write_text(text.clone());
+                state
+                    .last_clipboard_seq
+                    .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+                return Ok(text.clone());
+            }
+        }
+    }
 
     let app_show = app.clone();
     let _ = app.run_on_main_thread(move || {

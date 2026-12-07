@@ -106,6 +106,8 @@ pub fn run() {
             let initial_shortcuts = loaded.shortcuts.clone();
             let initial_hook_enabled = loaded.mouse_selection_translate
                 && loaded.selection_mode != SelectionMode::ShortcutOnly;
+            let initial_badge_enabled =
+                loaded.mouse_selection_translate && loaded.selection_mode == SelectionMode::Badge;
 
             app.manage(AppState {
                 config: Mutex::new(loaded),
@@ -135,7 +137,15 @@ pub fn run() {
             spawn_idle_watchdog(app.handle().clone());
             mouse_hook::start_mouse_selection_hook(app.handle().clone(), initial_hook_enabled);
             commands::prewarm_overlay_window(app.handle().clone());
-            commands::prewarm_trigger_window(app.handle().clone());
+            if initial_badge_enabled {
+                commands::prewarm_trigger_window(app.handle().clone());
+            }
+
+            // Show main window immediately unless launched with `--silent` (Windows autostart)
+            let silent_boot = std::env::args().any(|a| a == "--silent");
+            if !silent_boot {
+                commands::show_main_window(app.handle());
+            }
 
             // Main window lifecycle: hide to tray on Alt+F4 / close button, and auto-hide on blur
             if let Some(main_win) = app.get_webview_window("main") {
@@ -181,6 +191,7 @@ pub fn run() {
             commands::set_auto_hide_suspended,
             commands::hide_main_window,
             commands::write_clipboard_text,
+            commands::paste_text_to_active_window,
             commands::open_screenshot_overlay,
             commands::close_screenshot_overlay,
             commands::get_overlay_meta,

@@ -148,15 +148,21 @@ pub async fn download_and_install(
         },
     );
 
-    let resp = shared_http_client()
-        .get(&download_url)
-        .send()
-        .await
-        .map_err(|e| format!("下载安装包失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("下载返回错误状态码: {}", resp.status()));
-    }
+    let resp = match shared_http_client().get(&download_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            let proxied = format!("https://gh-proxy.com/{download_url}");
+            let r = shared_http_client()
+                .get(&proxied)
+                .send()
+                .await
+                .map_err(|e| format!("下载安装包失败（直连与国内加速均失败）: {e}"))?;
+            if !r.status().is_success() {
+                return Err(format!("下载返回错误状态码: {}", r.status()));
+            }
+            r
+        }
+    };
 
     let total = resp.content_length().unwrap_or(0);
     let safe_name = asset_name

@@ -4,9 +4,11 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { useAppStore } from "./store/useAppStore";
 import {
   hideCurrentWindow,
+  subscribeConfigUpdated,
   subscribeIncomingText,
   subscribeLocalLlmProgress,
   subscribeLocalLlmStatus,
+  subscribeOpenSettings,
   subscribeRapidOcrProgress,
   subscribeRapidOcrStatus,
   subscribeSystemError,
@@ -19,6 +21,7 @@ export default function App() {
     activeView,
     setActiveView,
     init,
+    syncConfig,
     handleChunkEvent,
     translate,
     setUpdateProgress,
@@ -52,6 +55,8 @@ export default function App() {
         void translate(text);
       })
     );
+    register(subscribeOpenSettings(() => setActiveView("settings")));
+    register(subscribeConfigUpdated(syncConfig));
     register(subscribeUpdateProgress(setUpdateProgress));
     register(subscribeSystemError(setErrorMessage));
     register(subscribeLocalLlmProgress(setLocalLlmProgress));
@@ -79,6 +84,7 @@ export default function App() {
     };
   }, [
     init,
+    syncConfig,
     setActiveView,
     handleChunkEvent,
     translate,

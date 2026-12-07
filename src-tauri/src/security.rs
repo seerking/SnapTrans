@@ -163,7 +163,7 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
         let res = if enabled {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("获取当前程序路径失败: {e}"))?;
-            let quoted = format!("\"{}\"", exe.to_string_lossy());
+            let quoted = format!("\"{}\" --silent", exe.to_string_lossy());
             let wide = to_wide(&quoted);
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             let set_status = RegSetValueExW(

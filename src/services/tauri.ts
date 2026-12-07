@@ -73,6 +73,14 @@ export async function writeClipboardText(text: string): Promise<void> {
   await invoke("write_clipboard_text", { text });
 }
 
+export async function pasteTextToActiveWindow(text: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  await invoke("paste_text_to_active_window", { text });
+}
+
 export async function cancelTranslation(requestId?: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("cancel_translation", { requestId: requestId ?? null });
@@ -132,11 +140,14 @@ export async function subscribeOverlayClear(
   return listen("overlay:clear", () => handler());
 }
 
-export async function captureAndOcrRegion(region: OcrRegion): Promise<string> {
+export async function captureAndOcrRegion(
+  region: OcrRegion,
+  copyOnly = false
+): Promise<string> {
   if (!isTauriRuntime()) {
     return `[Mock OCR] Region (${region.x}, ${region.y}, ${region.width}x${region.height})`;
   }
-  return invoke<string>("capture_and_ocr", { region });
+  return invoke<string>("capture_and_ocr", { region, copyOnly });
 }
 
 export async function triggerSelectionCapture(): Promise<string> {
@@ -244,6 +255,22 @@ export async function subscribeSystemError(
     return () => {};
   }
   return listen<string>("snaptrans:error", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function subscribeOpenSettings(
+  handler: () => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("snaptrans:open-settings", () => handler());
+}
+
+export async function subscribeConfigUpdated(
+  handler: (config: AppConfig) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AppConfig>("config:updated", (event) => {
     handler(event.payload);
   });
 }
