@@ -198,7 +198,7 @@ fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> Result<(), String>
 
         let lower = fname.to_ascii_lowercase();
         if lower == "llama-server.exe" || lower == "llama-server" || lower.ends_with(".dll") {
-            let out_path = dest_dir.join(fname);
+            let out_path = dest_dir.join(&fname);
             let mut out_file =
                 File::create(&out_path).map_err(|e| format!("解压 {fname} 失败: {e}"))?;
             io::copy(&mut entry, &mut out_file)
