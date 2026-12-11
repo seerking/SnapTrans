@@ -1,7 +1,10 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   ArrowLeft,
   Download,
+  Eye,
+  EyeOff,
   Loader2,
   PlugZap,
   Plus,
@@ -17,55 +20,151 @@ import type {
   SelectionMode,
 } from "../types/translator";
 import { testProviderConnection } from "../services/tauri";
+import { formatMb } from "../utils/format";
 import { ShortcutRecorder } from "./ShortcutRecorder";
 import { LocalHunyuanCard } from "./LocalHunyuanCard";
 import { RapidOcrCard } from "./RapidOcrCard";
 
-type SettingsTab = "offline" | "shortcuts" | "providers";
-
-function formatBytes(bytes?: number): string {
-  if (!bytes) return "";
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+const LLM_PRESETS = [
+  {
+    name: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-chat",
+  },
+  {
+    name: "通义千问",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "qwen-plus",
+  },
+  {
+    name: "Kimi",
+    baseUrl: "https://api.moonshot.cn/v1",
+    model: "moonshot-v1-8k",
+  },
+  {
+    name: "智谱 GLM",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    model: "glm-4-flash",
+  },
+  {
+    name: "OpenRouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "openai/gpt-4o-mini",
+  },
+  {
+    name: "Ollama 本地",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    model: "qwen2.5:7b",
+  },
+] as const;
 
 export function SettingsPanel() {
   const {
     config,
+    configLoaded,
+    activeTab,
     updateInfo,
     checkingUpdate,
     updateProgress,
     updateError,
     setActiveView,
+    setSettingsTab,
     updateConfig,
     upsertProvider,
     removeProvider,
     checkForUpdates,
     installUpdate,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      config: s.config,
+      configLoaded: s.configLoaded,
+      activeTab: s.settingsTab,
+      updateInfo: s.updateInfo,
+      checkingUpdate: s.checkingUpdate,
+      updateProgress: s.updateProgress,
+      updateError: s.updateError,
+      setActiveView: s.setActiveView,
+      setSettingsTab: s.setSettingsTab,
+      updateConfig: s.updateConfig,
+      upsertProvider: s.upsertProvider,
+      removeProvider: s.removeProvider,
+      checkForUpdates: s.checkForUpdates,
+      installUpdate: s.installUpdate,
+    }))
+  );
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>("offline");
-
-  const editableProviders = config.providers.filter(
-    (p) => p.kind !== "local_hunyuan"
+  const editableProviders = useMemo(
+    () => config.providers.filter((p) => p.kind !== "local_hunyuan"),
+    [config.providers]
   );
 
   const [selectedId, setSelectedId] = useState<string>(
     editableProviders[0]?.id ?? ""
   );
-  const current = editableProviders.find((p) => p.id === selectedId);
-
-  const [draft, setDraft] = useState<ProviderConfig | null>(current ?? null);
+  const [draft, setDraft] = useState<ProviderConfig | null>(null);
+  const [showApiKey, setShowApiKey] = useState(false);
   const [savedTip, setSavedTip] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [excludedInput, setExcludedInput] = useState(
+    (config.excludedApps ?? []).join(", ")
+  );
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
 
+  const savedTimerRef = useRef<number | null>(null);
+
+  // Keep draft synchronized once config finishes loading (prevents cold-start empty-key overwrite)
+  useEffect(() => {
+    if (!configLoaded) return;
+    const matched =
+      editableProviders.find((p) => p.id === selectedId) ??
+      editableProviders[0] ??
+      null;
+    if (matched) {
+      setSelectedId(matched.id);
+      setDraft({ ...matched });
+    } else {
+      setDraft(null);
+    }
+  }, [configLoaded, selectedId, editableProviders]);
+
+  useEffect(() => {
+    setExcludedInput((config.excludedApps ?? []).join(", "));
+  }, [config.excludedApps]);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
+
   const selectProvider = (provider: ProviderConfig) => {
     setSelectedId(provider.id);
     setDraft({ ...provider });
+    setShowApiKey(false);
     setTestResult(null);
+  };
+
+  const safeUpdateConfig = async (partial: Parameters<typeof updateConfig>[0]) => {
+    setSettingsError(null);
+    try {
+      await updateConfig(partial);
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSaveExcludedApps = () => {
+    const parsed = excludedInput
+      .split(/[,，;\s]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    void safeUpdateConfig({ excludedApps: Array.from(new Set(parsed)) });
   };
 
   const handleAddProvider = async () => {
@@ -92,11 +191,31 @@ export function SettingsPanel() {
   };
 
   const handleSaveProvider = async () => {
-    if (!draft) return;
+    if (!draft || !configLoaded) return;
     try {
       await upsertProvider(draft);
       setSavedTip(true);
-      window.setTimeout(() => setSavedTip(false), 1500);
+      if (savedTimerRef.current) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+      savedTimerRef.current = window.setTimeout(() => setSavedTip(false), 1500);
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleDeleteProvider = async () => {
+    if (!draft || editableProviders.length <= 1) return;
+    const deletingId = draft.id;
+    try {
+      await removeProvider(deletingId);
+      const fallback = editableProviders.find((p) => p.id !== deletingId);
+      setSelectedId(fallback?.id ?? "");
+      setDraft(fallback ? { ...fallback } : null);
+      setTestResult(null);
     } catch (err) {
       setTestResult({
         ok: false,
@@ -159,7 +278,7 @@ export function SettingsPanel() {
           <button
             key={tab.id}
             type="button"
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() => setSettingsTab(tab.id)}
             className={`rounded-lg py-1.5 font-medium transition ${
               activeTab === tab.id
                 ? "bg-white text-sky-600 shadow-xs dark:bg-slate-800 dark:text-sky-400"
@@ -172,6 +291,12 @@ export function SettingsPanel() {
       </nav>
 
       <div className="flex-1 space-y-3.5 overflow-y-auto p-3.5 text-xs">
+        {settingsError && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-600 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+            {settingsError}
+          </div>
+        )}
+
         <div className={activeTab === "offline" ? "space-y-3.5" : "hidden"}>
           <RapidOcrCard />
           <LocalHunyuanCard />
@@ -183,7 +308,7 @@ export function SettingsPanel() {
                   在线更新
                 </h2>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  当前版本：v{updateInfo?.currentVersion ?? "0.7.1"}
+                  当前版本：v{updateInfo?.currentVersion ?? "0.7.2"}
                   {updateInfo && !updateInfo.hasUpdate && "（已是最新）"}
                 </p>
               </div>
@@ -215,7 +340,7 @@ export function SettingsPanel() {
                   <span className="font-semibold text-sky-700 dark:text-sky-300">
                     发现新版本 v{updateInfo.latestVersion}{" "}
                     {updateInfo.assetSize
-                      ? `(${formatBytes(updateInfo.assetSize)})`
+                      ? `(${formatMb(updateInfo.assetSize)})`
                       : ""}
                   </span>
                   {updateInfo.downloadUrl && (
@@ -314,7 +439,7 @@ export function SettingsPanel() {
                     key={item.id}
                     type="button"
                     onClick={() =>
-                      void updateConfig({
+                      void safeUpdateConfig({
                         selectionMode: item.id,
                         mouseSelectionTranslate: item.id !== "shortcut_only",
                       })
@@ -331,13 +456,43 @@ export function SettingsPanel() {
               </div>
             </div>
 
+            {/* Custom excluded apps */}
+            <div className="space-y-1 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
+              <span className="font-medium text-slate-700 dark:text-slate-200">
+                自定义划词排除应用（进程名，逗号分隔）
+              </span>
+              <div className="flex gap-1.5">
+                <input
+                  value={excludedInput}
+                  onChange={(e) => setExcludedInput(e.target.value)}
+                  onBlur={handleSaveExcludedApps}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleSaveExcludedApps();
+                  }}
+                  placeholder="例如: figma.exe, photoshop.exe, mstsc.exe"
+                  className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-900"
+                />
+              </div>
+            </div>
+
             <div className="space-y-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
+              <label className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={config.autoUnwrapLines}
+                  onChange={(e) =>
+                    void safeUpdateConfig({ autoUnwrapLines: e.target.checked })
+                  }
+                  className="rounded accent-sky-500"
+                />
+                自动合并 PDF / OCR 断行（减少英文论文碎片换行）
+              </label>
               <label className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
                 <input
                   type="checkbox"
                   checked={config.launchAtStartup}
                   onChange={(e) =>
-                    void updateConfig({ launchAtStartup: e.target.checked })
+                    void safeUpdateConfig({ launchAtStartup: e.target.checked })
                   }
                   className="rounded accent-sky-500"
                 />
@@ -348,7 +503,7 @@ export function SettingsPanel() {
                   type="checkbox"
                   checked={config.clipboardWatch}
                   onChange={(e) =>
-                    void updateConfig({ clipboardWatch: e.target.checked })
+                    void safeUpdateConfig({ clipboardWatch: e.target.checked })
                   }
                   className="rounded accent-sky-500"
                 />
@@ -359,7 +514,7 @@ export function SettingsPanel() {
                   type="checkbox"
                   checked={config.autoHideOnBlur}
                   onChange={(e) =>
-                    void updateConfig({ autoHideOnBlur: e.target.checked })
+                    void safeUpdateConfig({ autoHideOnBlur: e.target.checked })
                   }
                   className="rounded accent-sky-500"
                 />
@@ -386,8 +541,9 @@ export function SettingsPanel() {
               </div>
               <button
                 type="button"
-                onClick={handleAddProvider}
-                className="inline-flex items-center gap-1 rounded-lg bg-sky-500 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-sky-600"
+                disabled={!configLoaded}
+                onClick={() => void handleAddProvider()}
+                className="inline-flex items-center gap-1 rounded-lg bg-sky-500 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-sky-600 disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
                 新增引擎
@@ -404,15 +560,38 @@ export function SettingsPanel() {
                     draft?.id === p.id
                       ? "border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300"
                       : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
-                  }`}
+                  } ${!p.enabled ? "opacity-50" : ""}`}
                 >
                   {p.name}
                 </button>
               ))}
             </div>
 
-            {draft && (
+            {draft && configLoaded && (
               <div className="space-y-2.5 rounded-xl border border-slate-200/70 bg-white p-3 dark:border-slate-700 dark:bg-slate-900/80">
+                {draft.kind === "openai_compatible" && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-slate-400">快速填充：</span>
+                    {LLM_PRESETS.map((preset) => (
+                      <button
+                        key={preset.name}
+                        type="button"
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            name: preset.name,
+                            baseUrl: preset.baseUrl,
+                            model: preset.model,
+                          })
+                        }
+                        className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600 transition hover:border-sky-300 hover:text-sky-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      >
+                        {preset.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-2 gap-2">
                   <label className="space-y-1">
                     <span className="text-slate-500">名称</span>
@@ -459,15 +638,29 @@ export function SettingsPanel() {
                 <div className="grid grid-cols-2 gap-2">
                   <label className="space-y-1">
                     <span className="text-slate-500">API Key</span>
-                    <input
-                      type="password"
-                      value={draft.apiKey}
-                      onChange={(e) =>
-                        setDraft({ ...draft, apiKey: e.target.value })
-                      }
-                      placeholder="sk-..."
-                      className="w-full rounded-lg border border-slate-200 bg-transparent px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-sky-400 dark:border-slate-700"
-                    />
+                    <div className="relative flex items-center">
+                      <input
+                        type={showApiKey ? "text" : "password"}
+                        value={draft.apiKey}
+                        onChange={(e) =>
+                          setDraft({ ...draft, apiKey: e.target.value })
+                        }
+                        placeholder="sk-... (本地模型可留空)"
+                        className="w-full rounded-lg border border-slate-200 bg-transparent py-1.5 pr-7 pl-2.5 font-mono text-[11px] outline-none focus:border-sky-400 dark:border-slate-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowApiKey((v) => !v)}
+                        title={showApiKey ? "隐藏 API Key" : "显示 API Key"}
+                        className="absolute right-1.5 rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      >
+                        {showApiKey ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
                   </label>
                   <label className="space-y-1">
                     <span className="text-slate-500">Model</span>
@@ -496,6 +689,18 @@ export function SettingsPanel() {
                   </label>
                 )}
 
+                <label className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={draft.enabled}
+                    onChange={(e) =>
+                      setDraft({ ...draft, enabled: e.target.checked })
+                    }
+                    className="rounded accent-sky-500"
+                  />
+                  在主界面引擎下拉列表中启用
+                </label>
+
                 {testResult && (
                   <div
                     className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
@@ -512,15 +717,7 @@ export function SettingsPanel() {
                   <button
                     type="button"
                     disabled={editableProviders.length <= 1}
-                    onClick={() => {
-                      void removeProvider(draft.id);
-                      const fallback = editableProviders.find(
-                        (p) => p.id !== draft.id
-                      );
-                      setDraft(fallback ?? null);
-                      setSelectedId(fallback?.id ?? "");
-                      setTestResult(null);
-                    }}
+                    onClick={() => void handleDeleteProvider()}
                     className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-rose-500 transition hover:bg-rose-50 disabled:opacity-35 dark:hover:bg-rose-950/40"
                   >
                     <Trash2 className="h-3.5 w-3.5" />

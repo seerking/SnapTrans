@@ -26,7 +26,21 @@ export function ScreenshotOverlay() {
   const [current, setCurrent] = useState<Point | null>(null);
   const [busy, setBusy] = useState(false);
   const [copyOnly, setCopyOnly] = useState(false);
+
   const blobUrlRef = useRef<string>("");
+  const activateSeqRef = useRef(0);
+  const activatingRef = useRef(false);
+  const startRef = useRef<Point | null>(null);
+  const currentRef = useRef<Point | null>(null);
+  const busyRef = useRef(false);
+  const dimsRef = useRef<PhysicalDims | null>(null);
+  const copyOnlyRef = useRef(false);
+
+  startRef.current = start;
+  currentRef.current = current;
+  busyRef.current = busy;
+  dimsRef.current = dims;
+  copyOnlyRef.current = copyOnly;
 
   const replaceBlobUrl = (next: string) => {
     if (blobUrlRef.current) {
@@ -36,38 +50,98 @@ export function ScreenshotOverlay() {
     setBlobUrl(next);
   };
 
+  const commitSelection = async () => {
+    const s = startRef.current;
+    const c = currentRef.current;
+    if (!s || !c || busyRef.current) return;
+
+    const x = Math.max(0, Math.min(s.x, c.x));
+    const y = Math.max(0, Math.min(s.y, c.y));
+    const x2 = Math.min(window.innerWidth, Math.max(s.x, c.x));
+    const y2 = Math.min(window.innerHeight, Math.max(s.y, c.y));
+    const width = x2 - x;
+    const height = y2 - y;
+
+    if (width < 8 || height < 8) {
+      setStart(null);
+      setCurrent(null);
+      return;
+    }
+
+    setBusy(true);
+    busyRef.current = true;
+    try {
+      const d = dimsRef.current;
+      const scaleX = d
+        ? d.physicalWidth / Math.max(window.innerWidth, 1)
+        : window.devicePixelRatio || 1;
+      const scaleY = d
+        ? d.physicalHeight / Math.max(window.innerHeight, 1)
+        : window.devicePixelRatio || 1;
+
+      await captureAndOcrRegion(
+        {
+          x: Math.round(x * scaleX),
+          y: Math.round(y * scaleY),
+          width: Math.round(width * scaleX),
+          height: Math.round(height * scaleY),
+        },
+        copyOnlyRef.current
+      );
+    } catch {
+      await closeScreenshotOverlay();
+    } finally {
+      setBusy(false);
+      busyRef.current = false;
+      setStart(null);
+      setCurrent(null);
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
 
     const activateWithPayload = async (payload: PhysicalDims) => {
+      const seq = ++activateSeqRef.current;
+      activatingRef.current = true;
       setStart(null);
       setCurrent(null);
       setBusy(false);
       setDims(payload);
       try {
         const url = await fetchScreenshotBmpBlobUrl();
-        if (!cancelled) {
+        if (!cancelled && seq === activateSeqRef.current) {
           replaceBlobUrl(url);
         } else if (url) {
           URL.revokeObjectURL(url);
         }
       } catch {
-        await closeScreenshotOverlay();
+        if (!cancelled && seq === activateSeqRef.current) {
+          await closeScreenshotOverlay();
+        }
+      } finally {
+        if (seq === activateSeqRef.current) {
+          activatingRef.current = false;
+        }
       }
     };
 
     const register = (p: Promise<() => void>) => {
-      void p.then((fn) => {
-        if (cancelled) fn();
-        else unlisteners.push(fn);
-      });
+      void p
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisteners.push(fn);
+        })
+        .catch(() => {});
     };
 
     register(subscribeOverlayActivate(activateWithPayload));
 
     register(
       subscribeOverlayClear(() => {
+        activateSeqRef.current += 1;
+        activatingRef.current = false;
         setStart(null);
         setCurrent(null);
         setBusy(false);
@@ -75,12 +149,14 @@ export function ScreenshotOverlay() {
       })
     );
 
-    // Cold-mount recovery: if overlay:activate fired before our listener registered, pull meta now
-    void getOverlayMeta().then((meta) => {
-      if (!cancelled && meta && !blobUrlRef.current) {
-        void activateWithPayload(meta);
-      }
-    });
+    // Cold-mount recovery: only pull meta if no activation is already in flight or painted
+    void getOverlayMeta()
+      .then((meta) => {
+        if (!cancelled && meta && !blobUrlRef.current && !activatingRef.current) {
+          void activateWithPayload(meta);
+        }
+      })
+      .catch(() => {});
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -91,7 +167,15 @@ export function ScreenshotOverlay() {
         setCopyOnly((prev) => !prev);
       }
     };
+
+    const onWindowMouseUp = (e: MouseEvent) => {
+      if (e.button === 0 && startRef.current && !busyRef.current) {
+        void commitSelection();
+      }
+    };
+
     window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mouseup", onWindowMouseUp, true);
 
     return () => {
       cancelled = true;
@@ -99,6 +183,7 @@ export function ScreenshotOverlay() {
         unlisten();
       }
       window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mouseup", onWindowMouseUp, true);
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
       }
@@ -108,10 +193,16 @@ export function ScreenshotOverlay() {
   const rect =
     start && current
       ? {
-          x: Math.min(start.x, current.x),
-          y: Math.min(start.y, current.y),
-          width: Math.abs(current.x - start.x),
-          height: Math.abs(current.y - start.y),
+          x: Math.max(0, Math.min(start.x, current.x)),
+          y: Math.max(0, Math.min(start.y, current.y)),
+          width: Math.abs(
+            Math.max(0, Math.min(window.innerWidth, current.x)) -
+              Math.max(0, Math.min(window.innerWidth, start.x))
+          ),
+          height: Math.abs(
+            Math.max(0, Math.min(window.innerHeight, current.y)) -
+              Math.max(0, Math.min(window.innerHeight, start.y))
+          ),
         }
       : null;
 
@@ -124,39 +215,6 @@ export function ScreenshotOverlay() {
     void closeScreenshotOverlay();
   };
 
-  const handleMouseUp = async (e: React.MouseEvent) => {
-    if (e.button !== 0 || busy) return;
-    if (!rect || rect.width < 8 || rect.height < 8) {
-      setStart(null);
-      setCurrent(null);
-      return;
-    }
-
-    setBusy(true);
-    try {
-      const scaleX = dims
-        ? dims.physicalWidth / Math.max(window.innerWidth, 1)
-        : window.devicePixelRatio || 1;
-      const scaleY = dims
-        ? dims.physicalHeight / Math.max(window.innerHeight, 1)
-        : window.devicePixelRatio || 1;
-
-      await captureAndOcrRegion(
-        {
-          x: Math.round(rect.x * scaleX),
-          y: Math.round(rect.y * scaleY),
-          width: Math.round(rect.width * scaleX),
-          height: Math.round(rect.height * scaleY),
-        },
-        copyOnly
-      );
-    } catch {
-      await closeScreenshotOverlay();
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <div
       onMouseDown={(e) => {
@@ -165,9 +223,13 @@ export function ScreenshotOverlay() {
         setCurrent({ x: e.clientX, y: e.clientY });
       }}
       onMouseMove={(e) => {
-        if (start && !busy) setCurrent({ x: e.clientX, y: e.clientY });
+        if (!start || busy) return;
+        if ((e.buttons & 1) === 0) {
+          void commitSelection();
+          return;
+        }
+        setCurrent({ x: e.clientX, y: e.clientY });
       }}
-      onMouseUp={(e) => void handleMouseUp(e)}
       onContextMenu={(e) => {
         e.preventDefault();
         handleRightCancel();
@@ -180,6 +242,7 @@ export function ScreenshotOverlay() {
           alt=""
           draggable={false}
           onLoad={() => void showScreenshotOverlay()}
+          onError={() => void closeScreenshotOverlay()}
           className="pointer-events-none fixed inset-0 h-full w-full object-fill"
         />
       )}
@@ -190,7 +253,9 @@ export function ScreenshotOverlay() {
 
       <div
         onMouseDown={(e) => e.stopPropagation()}
-        onMouseUp={(e) => e.stopPropagation()}
+        onMouseUp={(e) => {
+          if (!start) e.stopPropagation();
+        }}
         className="fixed top-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-slate-900/90 px-3.5 py-1.5 text-xs font-medium text-white shadow-xl"
       >
         <div className="flex items-center rounded-full bg-white/10 p-0.5 text-[11px]">
@@ -238,9 +303,9 @@ export function ScreenshotOverlay() {
           }`}
         >
           <span
-            className={`absolute -top-6 left-0 rounded px-1.5 py-0.5 font-mono text-[10px] text-white ${
-              copyOnly ? "bg-teal-500" : "bg-sky-500"
-            }`}
+            className={`absolute left-0 rounded px-1.5 py-0.5 font-mono text-[10px] text-white ${
+              rect.y < 28 ? "top-1 left-1" : "-top-6"
+            } ${copyOnly ? "bg-teal-500" : "bg-sky-500"}`}
           >
             {Math.round(rect.width)} × {Math.round(rect.height)}
             {copyOnly ? " · 仅复制" : ""}

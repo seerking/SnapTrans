@@ -1,26 +1,36 @@
 import { useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Download, Loader2, ScanText, Square, Trash2 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 import type { OcrEngineKind } from "../types/translator";
-
-function formatMb(bytes: number): string {
-  if (!bytes) return "0 MB";
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+import { formatMb } from "../utils/format";
 
 export function RapidOcrCard() {
   const {
-    config,
-    rapidOcrStatus: status,
-    rapidOcrBusy: busy,
-    rapidOcrProgress: progress,
-    rapidOcrError: error,
+    ocrEngine,
+    status,
+    busy,
+    progress,
+    error,
     updateConfig,
     refreshRapidOcrStatus,
     installRapidOcrEngine,
     stopRapidOcrEngine,
     deleteRapidOcrEngine,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      ocrEngine: s.config.ocrEngine,
+      status: s.rapidOcrStatus,
+      busy: s.rapidOcrBusy,
+      progress: s.rapidOcrProgress,
+      error: s.rapidOcrError,
+      updateConfig: s.updateConfig,
+      refreshRapidOcrStatus: s.refreshRapidOcrStatus,
+      installRapidOcrEngine: s.installRapidOcrEngine,
+      stopRapidOcrEngine: s.stopRapidOcrEngine,
+      deleteRapidOcrEngine: s.deleteRapidOcrEngine,
+    }))
+  );
 
   const [mirror, setMirror] = useState<"github" | "gh_proxy">("gh_proxy");
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -36,7 +46,7 @@ export function RapidOcrCard() {
   }, [confirmDelete]);
 
   const installed = Boolean(status?.installed);
-  const activeEngine: OcrEngineKind = config.ocrEngine ?? "rapid_ocr";
+  const activeEngine: OcrEngineKind = ocrEngine ?? "rapid_ocr";
 
   return (
     <section className="space-y-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3 dark:border-indigo-900/60 dark:bg-indigo-950/20">
@@ -77,7 +87,7 @@ export function RapidOcrCard() {
           <button
             key={item.id}
             type="button"
-            onClick={() => void updateConfig({ ocrEngine: item.id })}
+            onClick={() => void updateConfig({ ocrEngine: item.id }).catch(() => {})}
             className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
               activeEngine === item.id
                 ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"

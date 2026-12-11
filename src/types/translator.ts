@@ -1,6 +1,7 @@
 export type ProviderKind = "openai_compatible" | "deepl" | "local_hunyuan";
 export type SelectionMode = "badge" | "auto" | "shortcut_only";
 export type OcrEngineKind = "rapid_ocr" | "windows_ocr";
+export type SettingsTab = "offline" | "shortcuts" | "providers";
 
 export interface ProviderConfig {
   id: string;
@@ -26,6 +27,8 @@ export interface AppConfig {
   mouseSelectionTranslate: boolean;
   selectionMode: SelectionMode;
   ocrEngine: OcrEngineKind;
+  excludedApps: string[];
+  autoUnwrapLines: boolean;
   clipboardWatch: boolean;
   autoHideOnBlur: boolean;
   launchAtStartup: boolean;
@@ -47,12 +50,6 @@ export interface OcrRegion {
   height: number;
 }
 
-export interface ScreenshotBackgroundPayload {
-  dataUrl: string;
-  physicalWidth: number;
-  physicalHeight: number;
-}
-
 export interface UpdateInfo {
   hasUpdate: boolean;
   currentVersion: string;
@@ -68,7 +65,7 @@ export interface UpdateProgressEvent {
   downloaded: number;
   total: number;
   percent: number;
-  status: "downloading" | "installing" | string;
+  status: "downloading" | "installing" | "error" | string;
 }
 
 export interface LocalLlmStatus {
@@ -112,6 +109,14 @@ export const LANGUAGES = [
   { code: "fr", label: "Français" },
   { code: "de", label: "Deutsch" },
   { code: "es", label: "Español" },
+  { code: "ru", label: "Русский" },
+  { code: "pt", label: "Português" },
+  { code: "it", label: "Italiano" },
+  { code: "ar", label: "العربية" },
+  { code: "th", label: "ไทย" },
+  { code: "vi", label: "Tiếng Việt" },
+  { code: "id", label: "Bahasa Indonesia" },
+  { code: "nl", label: "Nederlands" },
 ] as const;
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -121,6 +126,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   mouseSelectionTranslate: true,
   selectionMode: "badge",
   ocrEngine: "rapid_ocr",
+  excludedApps: [],
+  autoUnwrapLines: false,
   clipboardWatch: false,
   autoHideOnBlur: true,
   launchAtStartup: false,

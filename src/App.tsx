@@ -17,57 +17,51 @@ import {
 } from "./services/tauri";
 
 export default function App() {
-  const {
-    activeView,
-    setActiveView,
-    init,
-    syncConfig,
-    handleChunkEvent,
-    translate,
-    setUpdateProgress,
-    setErrorMessage,
-    setLocalLlmProgress,
-    setLocalLlmStatus,
-    setRapidOcrProgress,
-    setRapidOcrStatus,
-  } = useAppStore();
+  const activeView = useAppStore((s) => s.activeView);
 
   useEffect(() => {
-    void init();
+    const store = useAppStore.getState();
+    void store.init();
 
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
 
     const register = (promise: Promise<() => void>) => {
-      void promise.then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisteners.push(fn);
-        }
-      });
+      void promise
+        .then((fn) => {
+          if (cancelled) {
+            fn();
+          } else {
+            unlisteners.push(fn);
+          }
+        })
+        .catch(() => {});
     };
 
-    register(subscribeTranslateChunks(handleChunkEvent));
+    register(subscribeTranslateChunks((ev) => useAppStore.getState().handleChunkEvent(ev)));
     register(
       subscribeIncomingText((text) => {
-        useAppStore.getState().setActiveView("translator");
-        void translate(text);
+        const st = useAppStore.getState();
+        st.setActiveView("translator");
+        void st.translate(text, true);
       })
     );
-    register(subscribeOpenSettings(() => setActiveView("settings")));
-    register(subscribeConfigUpdated(syncConfig));
-    register(subscribeUpdateProgress(setUpdateProgress));
-    register(subscribeSystemError(setErrorMessage));
-    register(subscribeLocalLlmProgress(setLocalLlmProgress));
-    register(subscribeLocalLlmStatus(setLocalLlmStatus));
-    register(subscribeRapidOcrProgress(setRapidOcrProgress));
-    register(subscribeRapidOcrStatus(setRapidOcrStatus));
+    register(subscribeOpenSettings(() => useAppStore.getState().setActiveView("settings")));
+    register(subscribeConfigUpdated((cfg) => useAppStore.getState().syncConfig(cfg)));
+    register(subscribeUpdateProgress((ev) => useAppStore.getState().setUpdateProgress(ev)));
+    register(subscribeSystemError((msg) => useAppStore.getState().setErrorMessage(msg)));
+    register(subscribeLocalLlmProgress((ev) => useAppStore.getState().setLocalLlmProgress(ev)));
+    register(subscribeLocalLlmStatus((st) => useAppStore.getState().setLocalLlmStatus(st)));
+    register(subscribeRapidOcrProgress((ev) => useAppStore.getState().setRapidOcrProgress(ev)));
+    register(subscribeRapidOcrStatus((st) => useAppStore.getState().setRapidOcrStatus(st)));
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (useAppStore.getState().activeView === "settings") {
-          setActiveView("translator");
+        const st = useAppStore.getState();
+        if (st.historyOpen) {
+          st.setHistoryOpen(false);
+        } else if (st.activeView === "settings") {
+          st.setActiveView("translator");
         } else {
           void hideCurrentWindow();
         }
@@ -82,19 +76,7 @@ export default function App() {
       }
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [
-    init,
-    syncConfig,
-    setActiveView,
-    handleChunkEvent,
-    translate,
-    setUpdateProgress,
-    setErrorMessage,
-    setLocalLlmProgress,
-    setLocalLlmStatus,
-    setRapidOcrProgress,
-    setRapidOcrStatus,
-  ]);
+  }, []);
 
   return (
     <div className="h-screen w-screen p-1.5">

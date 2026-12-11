@@ -46,11 +46,13 @@ impl CapturedScreen {
 
         let x0 = region.x.clamp(0, max_w);
         let y0 = region.y.clamp(0, max_h);
-        let x1 = (region.x + region.width as i32).clamp(0, max_w);
-        let y1 = (region.y + region.height as i32).clamp(0, max_h);
+        let rw = i32::try_from(region.width).unwrap_or(i32::MAX);
+        let rh = i32::try_from(region.height).unwrap_or(i32::MAX);
+        let x1 = region.x.saturating_add(rw).clamp(0, max_w);
+        let y1 = region.y.saturating_add(rh).clamp(0, max_h);
 
-        let cw = (x1 - x0) as u32;
-        let ch = (y1 - y0) as u32;
+        let cw = (x1 - x0).max(0) as u32;
+        let ch = (y1 - y0).max(0) as u32;
         if cw < 4 || ch < 4 {
             return Err("选区过小，请重新框选".into());
         }
@@ -156,6 +158,12 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             return Err("CreateCompatibleBitmap 失败".into());
         }
         let old_obj = SelectObject(mem_dc, bitmap);
+        if old_obj.is_invalid() {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return Err("SelectObject 失败".into());
+        }
 
         let blt_ok = BitBlt(
             mem_dc,
@@ -168,6 +176,16 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             bounds.y,
             SRCCOPY,
         );
+
+        // Win32 GDI contract: bitmap MUST NOT be selected into any DC when calling GetDIBits
+        SelectObject(mem_dc, old_obj);
+
+        if blt_ok.is_err() {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return Err("截屏 BitBlt 失败".into());
+        }
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -184,7 +202,12 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
 
         let pixel_bytes = (width as usize) * (height as usize) * 4;
         let mut bmp = vec![0u8; BMP_HEADER_LEN + pixel_bytes];
-        write_bmp_header(&mut bmp[..BMP_HEADER_LEN], bounds.width, bounds.height, pixel_bytes as u32);
+        write_bmp_header(
+            &mut bmp[..BMP_HEADER_LEN],
+            bounds.width,
+            bounds.height,
+            pixel_bytes as u32,
+        );
 
         let lines = GetDIBits(
             mem_dc,
@@ -196,12 +219,11 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             DIB_RGB_COLORS,
         );
 
-        SelectObject(mem_dc, old_obj);
         let _ = DeleteObject(bitmap);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(None, screen_dc);
 
-        if blt_ok.is_err() || lines == 0 {
+        if lines == 0 {
             return Err("截屏读取像素失败".into());
         }
 
@@ -283,12 +305,12 @@ pub fn wait_for_modifiers_release(max_wait_ms: u64) {
 #[cfg(not(target_os = "windows"))]
 pub fn wait_for_modifiers_release(_max_wait_ms: u64) {}
 
-/// Releases Alt/Shift only if currently held down, then simulates a clean Ctrl+C.
+/// Releases held Alt/Shift/Win modifiers, then simulates a clean Ctrl+<key>.
 #[cfg(target_os = "windows")]
-pub fn simulate_copy_shortcut() {
+fn simulate_ctrl_key(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-        VK_C, VK_CONTROL, VK_MENU, VK_SHIFT,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
 
     let make_key = |vk, flags| INPUT {
@@ -302,56 +324,48 @@ pub fn simulate_copy_shortcut() {
         },
     };
 
-    let mut inputs = Vec::with_capacity(6);
+    let mut inputs = Vec::with_capacity(8);
     unsafe {
-        if (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
-            inputs.push(make_key(VK_MENU, KEYEVENTF_KEYUP));
-        }
-        if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
-            inputs.push(make_key(VK_SHIFT, KEYEVENTF_KEYUP));
+        for vk in [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
+            if (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 {
+                inputs.push(make_key(vk, KEYEVENTF_KEYUP));
+            }
         }
         inputs.push(make_key(VK_CONTROL, Default::default()));
-        inputs.push(make_key(VK_C, Default::default()));
-        inputs.push(make_key(VK_C, KEYEVENTF_KEYUP));
+        inputs.push(make_key(key, Default::default()));
+        inputs.push(make_key(key, KEYEVENTF_KEYUP));
         inputs.push(make_key(VK_CONTROL, KEYEVENTF_KEYUP));
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        if sent == 0 {
+            return Err("目标窗口权限较高（UIPI 隔离），无法自动模拟按键".into());
+        }
     }
+    Ok(())
+}
+
+/// Releases Alt/Shift/Win if currently held down, then simulates a clean Ctrl+C.
+#[cfg(target_os = "windows")]
+pub fn simulate_copy_shortcut() -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_C;
+    simulate_ctrl_key(VK_C)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn simulate_copy_shortcut() {}
+pub fn simulate_copy_shortcut() -> Result<(), String> {
+    Ok(())
+}
 
 /// Injects a clean Ctrl+V keypress into the active foreground application.
 #[cfg(target_os = "windows")]
-pub fn simulate_paste_shortcut() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
-    };
-
-    let make_key = |vk, flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    };
-
-    let inputs = [
-        make_key(VK_CONTROL, Default::default()),
-        make_key(VK_V, Default::default()),
-        make_key(VK_V, KEYEVENTF_KEYUP),
-        make_key(VK_CONTROL, KEYEVENTF_KEYUP),
-    ];
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+pub fn simulate_paste_shortcut() -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_V;
+    simulate_ctrl_key(VK_V)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn simulate_paste_shortcut() {}
+pub fn simulate_paste_shortcut() -> Result<(), String> {
+    Ok(())
+}
 
 /// Returns true if the current foreground window belongs to SnapTrans itself.
 #[cfg(target_os = "windows")]
@@ -375,16 +389,19 @@ pub fn is_foreground_our_process() -> bool {
     false
 }
 
-/// Returns true if the foreground process is a terminal or shell where injecting Ctrl+C
-/// could send SIGINT or copy files unexpectedly.
+/// Returns true if the foreground process is a terminal, shell, or user-excluded app
+/// where injecting Ctrl+C could send SIGINT or interfere with workflows.
 #[cfg(target_os = "windows")]
-pub fn is_foreground_blacklisted_for_auto_copy() -> bool {
+pub fn is_foreground_blacklisted_for_auto_copy(extra_blacklist: &[String]) -> bool {
+    use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::ProcessStatus::K32GetModuleBaseNameW;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-    const BLACKLIST: &[&str] = &[
+    const BUILTIN_BLACKLIST: &[&str] = &[
         "windowsterminal.exe",
         "cmd.exe",
         "powershell.exe",
@@ -409,19 +426,38 @@ pub fn is_foreground_blacklisted_for_auto_copy() -> bool {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
         };
-        let mut buf = [0u16; 260];
-        let len = K32GetModuleBaseNameW(handle, None, &mut buf);
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
         let _ = CloseHandle(handle);
-        if len == 0 {
+        if !ok || len == 0 {
             return false;
         }
-        let name = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-        BLACKLIST.iter().any(|&b| b == name)
+        let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = full_path
+            .rsplit('\\')
+            .next()
+            .unwrap_or(&full_path)
+            .to_ascii_lowercase();
+
+        if BUILTIN_BLACKLIST.iter().any(|&b| b == name) {
+            return true;
+        }
+        extra_blacklist.iter().any(|entry| {
+            let trimmed = entry.trim().to_ascii_lowercase();
+            !trimmed.is_empty() && (trimmed == name || format!("{trimmed}.exe") == name)
+        })
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn is_foreground_blacklisted_for_auto_copy() -> bool {
+pub fn is_foreground_blacklisted_for_auto_copy(_extra_blacklist: &[String]) -> bool {
     false
 }
 

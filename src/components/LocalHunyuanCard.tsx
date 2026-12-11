@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   CheckCircle2,
   Cpu,
@@ -9,26 +10,36 @@ import {
   Trash2,
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
-
-function formatMb(bytes: number): string {
-  if (!bytes) return "0 MB";
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+import { formatMb } from "../utils/format";
 
 export function LocalHunyuanCard() {
   const {
-    config,
-    localLlmStatus: status,
-    localLlmBusy: busy,
-    localLlmProgress: progress,
-    localLlmError: error,
+    activeProviderId,
+    status,
+    busy,
+    progress,
+    error,
     setActiveProvider,
     refreshLocalLlmStatus,
     installHunyuan,
     startHunyuan,
     stopHunyuan,
     deleteHunyuan,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      activeProviderId: s.config.activeProviderId,
+      status: s.localLlmStatus,
+      busy: s.localLlmBusy,
+      progress: s.localLlmProgress,
+      error: s.localLlmError,
+      setActiveProvider: s.setActiveProvider,
+      refreshLocalLlmStatus: s.refreshLocalLlmStatus,
+      installHunyuan: s.installHunyuan,
+      startHunyuan: s.startHunyuan,
+      stopHunyuan: s.stopHunyuan,
+      deleteHunyuan: s.deleteHunyuan,
+    }))
+  );
 
   const [mirror, setMirror] = useState<"hf_mirror" | "huggingface">("hf_mirror");
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -44,7 +55,7 @@ export function LocalHunyuanCard() {
   }, [confirmDelete]);
 
   const ready = Boolean(status?.runtimeInstalled && status?.modelInstalled);
-  const isCurrentEngine = config.activeProviderId === "hunyuan-local";
+  const isCurrentEngine = activeProviderId === "hunyuan-local";
 
   return (
     <section className="space-y-2.5 rounded-xl border border-teal-200/80 bg-teal-50/40 p-3 dark:border-teal-900/60 dark:bg-teal-950/20">

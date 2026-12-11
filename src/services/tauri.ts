@@ -150,19 +150,17 @@ export async function captureAndOcrRegion(
   return invoke<string>("capture_and_ocr", { region, copyOnly });
 }
 
-export async function triggerSelectionCapture(): Promise<string> {
-  if (!isTauriRuntime()) {
-    return "SnapTrans makes desktop translation effortless and instant.";
-  }
-  return invoke<string>("capture_selection_text");
+export async function setTriggerHoverPaused(paused: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_trigger_hover_paused", { paused });
 }
 
 export async function checkUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
       hasUpdate: false,
-      currentVersion: "0.2.0",
-      latestVersion: "0.2.0",
+      currentVersion: "0.7.2",
+      latestVersion: "0.7.2",
       releaseNotes: "当前为浏览器预览模式",
       releaseUrl: "https://github.com/seerking/SnapTrans/releases",
     };

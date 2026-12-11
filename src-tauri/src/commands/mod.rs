@@ -1,10 +1,10 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{
-    ipc::Response, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
+    ipc::Response, menu::MenuItem, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize,
+    State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::Notify;
@@ -21,13 +21,15 @@ use crate::ocr::{
 use crate::providers;
 use crate::security;
 use crate::shortcuts;
+use crate::tray;
 use crate::updater::{self, UpdateInfo};
 
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub pinned: Mutex<bool>,
     pub captured_screen: Mutex<Option<CapturedScreen>>,
-    pub suppress_clipboard_watch: AtomicBool,
+    pub clipboard_suppress_count: AtomicUsize,
+    pub capture_selection_in_flight: AtomicBool,
     pub last_clipboard_seq: AtomicU32,
     pub last_shown_ms: AtomicU64,
     pub auto_hide_suspended: AtomicBool,
@@ -35,10 +37,14 @@ pub struct AppState {
     pub badge_anchor: Mutex<Option<(i32, i32)>>,
     pub badge_generation: AtomicU64,
     pub trigger_visible: AtomicBool,
+    pub trigger_hover_paused: AtomicBool,
     pub trigger_rect: Mutex<(i32, i32, i32, i32)>,
     pub overlay_visible: AtomicBool,
     pub overlay_opening: AtomicBool,
+    pub overlay_session_id: AtomicU64,
     pub shortcuts_suspended: AtomicBool,
+    pub updating: AtomicBool,
+    pub tray_toggle_sel_item: Mutex<Option<Arc<MenuItem<Wry>>>>,
     pub clipboard_watch_notify: Arc<Notify>,
     pub local_llm: LocalLlmManager,
     pub rapid_ocr: RapidOcrManager,
@@ -51,22 +57,54 @@ pub struct OverlayActivatePayload {
     pub physical_height: u32,
 }
 
-struct SuppressGuard<'a>(&'a AtomicBool);
-impl Drop for SuppressGuard<'_> {
+struct BoolResetGuard<'a>(&'a AtomicBool);
+impl Drop for BoolResetGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
 }
 
+struct ClipboardSuppressGuard<'a>(&'a AtomicUsize);
+impl<'a> ClipboardSuppressGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+impl Drop for ClipboardSuppressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Monotonic millisecond clock immune to NTP or manual system clock jumps.
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 pub fn show_main_window(app: &AppHandle) {
     show_main_window_at(app, None);
+}
+
+fn clamp_position_to_work_area(
+    ax: i32,
+    ay: i32,
+    w: i32,
+    h: i32,
+) -> (i32, i32) {
+    let (mut px, mut py) = (ax + 12, ay + 16);
+    if let Some((left, top, right, bottom)) = capture::get_monitor_work_area_for_point(ax, ay) {
+        if px + w > right - 8 {
+            px = (right - w - 8).max(left + 8);
+        }
+        if py + h > bottom - 8 {
+            py = (ay - h - 16).max(top + 8);
+        }
+        px = px.clamp(left + 8, (right - w - 8).max(left + 8));
+        py = py.clamp(top + 8, (bottom - h - 8).max(top + 8));
+    }
+    (px, py)
 }
 
 /// Shows the main window, optionally anchoring near a physical screen point `(x, y)`
@@ -82,28 +120,32 @@ pub fn show_main_window_at(app: &AppHandle, anchor: Option<(i32, i32)>) {
         .unwrap_or(false);
     let already_visible = window.is_visible().unwrap_or(false);
 
+    // Unminimize first so outer_size() reflects real restored dimensions
+    let _ = window.unminimize();
+
     if let Some((ax, ay)) = anchor {
         if !(pinned && already_visible) {
             if let Ok(win_size) = window.outer_size() {
-                let w = win_size.width as i32;
-                let h = win_size.height as i32;
-                let (mut px, mut py) = (ax + 12, ay + 16);
-
-                if let Some((left, top, right, bottom)) =
-                    capture::get_monitor_work_area_for_point(ax, ay)
-                {
-                    if px + w > right - 8 {
-                        px = (right - w - 8).max(left + 8);
-                    }
-                    if py + h > bottom - 8 {
-                        // Flip above cursor/selection if bottom overflows
-                        py = (ay - h - 16).max(top + 8);
-                    }
-                    px = px.clamp(left + 8, (right - w - 8).max(left + 8));
-                    py = py.clamp(top + 8, (bottom - h - 8).max(top + 8));
-                }
-
+                let (px, py) = clamp_position_to_work_area(
+                    ax,
+                    ay,
+                    win_size.width as i32,
+                    win_size.height as i32,
+                );
                 let _ = window.set_position(PhysicalPosition::new(px, py));
+
+                // Re-clamp once in case moving across mixed-DPI monitors triggered WM_DPICHANGED
+                if let Ok(after_size) = window.outer_size() {
+                    if after_size != win_size {
+                        let (px2, py2) = clamp_position_to_work_area(
+                            ax,
+                            ay,
+                            after_size.width as i32,
+                            after_size.height as i32,
+                        );
+                        let _ = window.set_position(PhysicalPosition::new(px2, py2));
+                    }
+                }
             }
         }
     }
@@ -113,7 +155,6 @@ pub fn show_main_window_at(app: &AppHandle, anchor: Option<(i32, i32)>) {
     }
 
     let _ = window.show();
-    let _ = window.unminimize();
     let _ = window.set_focus();
 }
 
@@ -132,8 +173,9 @@ fn ensure_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         return Ok(existing);
     }
 
-    WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
+    let win = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
         .title("SnapTrans Screenshot")
+        .inner_size(1.0, 1.0)
         .decorations(false)
         .transparent(false)
         .always_on_top(true)
@@ -141,64 +183,28 @@ fn ensure_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         .skip_taskbar(true)
         .visible(false)
         .build()
-        .map_err(|e| format!("无法初始化截图遮罩窗: {e}"))
-}
+        .map_err(|e| format!("无法初始化截图遮罩窗: {e}"))?;
 
-pub fn prewarm_overlay_window(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let _ = ensure_overlay_window(&app);
-    });
-}
-
-#[cfg(target_os = "windows")]
-fn apply_no_activate_style(win: &WebviewWindow) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    };
-
-    if let Ok(raw_hwnd) = win.hwnd() {
-        let hwnd = HWND(raw_hwnd.0);
-        unsafe {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next = ex | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+    // Guard against Alt+F4 or external destruction so overlay_visible & BMP cache never stick
+    let app_handle = app.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            close_overlay_window(&app_handle);
         }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn apply_no_activate_style(_win: &WebviewWindow) {}
-
-fn ensure_trigger_window(app: &AppHandle) -> Result<WebviewWindow, String> {
-    if let Some(existing) = app.get_webview_window("trigger") {
-        return Ok(existing);
-    }
-
-    let win = WebviewWindowBuilder::new(app, "trigger", WebviewUrl::App("trigger.html".into()))
-        .title("SnapTrans Trigger")
-        .inner_size(36.0, 36.0)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .resizable(false)
-        .skip_taskbar(true)
-        .shadow(false)
-        .focused(false)
-        .visible(false)
-        .build()
-        .map_err(|e| format!("无法初始化划词浮标窗: {e}"))?;
-
-    apply_no_activate_style(&win);
-    Ok(win)
-}
-
-pub fn prewarm_trigger_window(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        let _ = ensure_trigger_window(&app);
+        WindowEvent::Destroyed => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.overlay_session_id.fetch_add(1, Ordering::SeqCst);
+                state.overlay_visible.store(false, Ordering::SeqCst);
+                if let Ok(mut guard) = state.captured_screen.lock() {
+                    *guard = None;
+                }
+            }
+        }
+        _ => {}
     });
+
+    Ok(win)
 }
 
 pub fn is_point_inside_trigger(app: &AppHandle, x: i32, y: i32) -> bool {
@@ -219,51 +225,67 @@ pub fn hide_trigger_badge(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
+    state.trigger_hover_paused.store(false, Ordering::SeqCst);
     if !state.trigger_visible.swap(false, Ordering::SeqCst) {
         return;
     }
     mouse_hook::set_trigger_visible_flag(false);
-    let app_clone = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app_clone.get_webview_window("trigger") {
-            #[cfg(target_os = "windows")]
-            {
-                use windows::Win32::Foundation::HWND;
-                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-                if let Ok(raw_hwnd) = win.hwnd() {
-                    unsafe {
-                        let _ = ShowWindow(HWND(raw_hwnd.0), SW_HIDE);
-                    }
-                }
-            }
-            let _ = win.hide();
-        }
+    let _ = app.run_on_main_thread(|| {
+        crate::native_trigger::hide_on_main_thread();
     });
 }
 
-/// Closes the hidden trigger WebView2 when leaving Badge mode to save ~80 MB RAM.
+/// Destroys the native Win32 trigger badge window when leaving Badge mode or exiting.
 pub fn destroy_trigger_window(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.trigger_visible.store(false, Ordering::SeqCst);
+        state.trigger_hover_paused.store(false, Ordering::SeqCst);
     }
     mouse_hook::set_trigger_visible_flag(false);
-    let app_clone = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app_clone.get_webview_window("trigger") {
-            let _ = win.close();
+    let _ = app.run_on_main_thread(|| {
+        crate::native_trigger::destroy_on_main_thread();
+    });
+}
+
+fn schedule_trigger_auto_hide(app: AppHandle, gen: u64, delay_ms: u64) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if let Some(st) = app.try_state::<AppState>() {
+            if st.badge_generation.load(Ordering::SeqCst) == gen
+                && !st.trigger_hover_paused.load(Ordering::SeqCst)
+            {
+                hide_trigger_badge(&app);
+            }
         }
     });
 }
 
-/// Shows the 36x36 floating icon near `(x, y)` without stealing focus from the user's active app.
+pub fn set_trigger_hover_paused_inner(app: &AppHandle, paused: bool) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    state.trigger_hover_paused.store(paused, Ordering::SeqCst);
+    if !paused && state.trigger_visible.load(Ordering::SeqCst) {
+        let gen = state.badge_generation.load(Ordering::SeqCst);
+        schedule_trigger_auto_hide(app.clone(), gen, 900);
+    }
+}
+
+/// Pauses/resumes the floating trigger badge auto-hide timer when user hovers over it.
+#[tauri::command]
+pub fn set_trigger_hover_paused(app: AppHandle, paused: bool) {
+    set_trigger_hover_paused_inner(&app, paused);
+}
+
+/// Shows the 36x36 native Win32 floating icon near `(x, y)` without stealing focus or spawning WebView2.
 pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
     let state = app.state::<AppState>();
     if let Ok(mut guard) = state.badge_anchor.lock() {
         *guard = Some((x, y));
     };
+    state.trigger_hover_paused.store(false, Ordering::SeqCst);
     let gen = state.badge_generation.fetch_add(1, Ordering::SeqCst) + 1;
     state.trigger_visible.store(true, Ordering::SeqCst);
-    mouse_hook::set_trigger_visible_flag(true);
 
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -276,72 +298,24 @@ pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
             }
         }
 
-        let Ok(win) = ensure_trigger_window(&app_ui) else {
-            return;
-        };
-
-        let size = win.outer_size().map(|s| s.width as i32).unwrap_or(44);
-        let (mut px, mut py) = (x + 12, y + 12);
-        if let Some((left, top, right, bottom)) = capture::get_monitor_work_area_for_point(x, y) {
-            if px + size > right - 6 {
-                px = (x - size - 12).max(left + 6);
-            }
-            if py + size > bottom - 6 {
-                py = (y - size - 12).max(top + 6);
-            }
-        }
-
-        if let Some(st) = app_ui.try_state::<AppState>() {
-            if let Ok(mut rect) = st.trigger_rect.lock() {
-                *rect = (px, py, px + size, py + size);
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            use windows::Win32::Foundation::HWND;
-            use windows::Win32::UI::WindowsAndMessaging::{
-                SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-            };
-            if let Ok(raw_hwnd) = win.hwnd() {
-                unsafe {
-                    let _ = SetWindowPos(
-                        HWND(raw_hwnd.0),
-                        HWND_TOPMOST,
-                        px,
-                        py,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+        if let Some(actual_rect) = crate::native_trigger::show_at_on_main_thread(&app_ui, x, y) {
+            if let Some(st) = app_ui.try_state::<AppState>() {
+                if let Ok(mut rect) = st.trigger_rect.lock() {
+                    *rect = actual_rect;
                 }
-            } else {
-                let _ = win.set_position(PhysicalPosition::new(px, py));
-                let _ = win.show();
             }
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = win.set_position(PhysicalPosition::new(px, py));
-            let _ = win.show();
+            // Enable fast-path hook checks only AFTER trigger_rect is updated
+            mouse_hook::set_trigger_visible_flag(true);
         }
     });
 
-    // Auto-hide badge after 3.2s if user ignores it
-    let app_clone = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(3200)).await;
-        if let Some(st) = app_clone.try_state::<AppState>() {
-            if st.badge_generation.load(Ordering::SeqCst) == gen {
-                hide_trigger_badge(&app_clone);
-            }
-        }
-    });
+    // Auto-hide badge after 3.2s if user ignores it (paused while hovered)
+    schedule_trigger_auto_hide(app.clone(), gen, 3200);
 }
 
 pub fn close_overlay_window(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
+        state.overlay_session_id.fetch_add(1, Ordering::SeqCst);
         state.overlay_visible.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = state.captured_screen.lock() {
             *guard = None;
@@ -351,9 +325,8 @@ pub fn close_overlay_window(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         if let Some(overlay) = app_ui.get_webview_window("overlay") {
             let _ = overlay.hide();
-            // Shrink hidden overlay to 1x1 to release 4K/multi-monitor DXGI SwapChain VRAM
-            let _ = overlay.set_size(PhysicalSize::new(1, 1));
-            let _ = overlay.emit("overlay:clear", ());
+            // Destroy overlay WebView2 immediately on close to reclaim ~25-40 MB idle RAM
+            let _ = overlay.destroy();
         }
     });
 }
@@ -377,23 +350,29 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
     {
         return Ok(());
     }
-    let _opening_guard = SuppressGuard(&state.overlay_opening);
+    let _opening_guard = BoolResetGuard(&state.overlay_opening);
 
-    // Hide trigger badge & main window before capturing so neither appears in the screenshot
-    hide_trigger_badge(&app);
+    // Hide native trigger badge & main window synchronously on main thread before capturing
+    state.trigger_hover_paused.store(false, Ordering::SeqCst);
+    let badge_was_visible = state.trigger_visible.swap(false, Ordering::SeqCst);
+    mouse_hook::set_trigger_visible_flag(false);
 
-    let main_was_visible = app
-        .get_webview_window("main")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
-    if main_was_visible {
-        let app_hide = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(w) = app_hide.get_webview_window("main") {
+    let (hide_tx, hide_rx) = tokio::sync::oneshot::channel::<bool>();
+    let app_hide = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        crate::native_trigger::hide_on_main_thread();
+        let mut hid_any = badge_was_visible;
+        if let Some(w) = app_hide.get_webview_window("main") {
+            if w.is_visible().unwrap_or(false) {
                 let _ = w.hide();
+                hid_any = true;
             }
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let _ = hide_tx.send(hid_any);
+    });
+    if hide_rx.await.unwrap_or(false) {
+        // Brief pause for DWM composition frame after hiding our own windows
+        tokio::time::sleep(Duration::from_millis(35)).await;
     }
 
     let captured = tokio::task::spawn_blocking(capture::capture_virtual_screen)
@@ -401,6 +380,7 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
         .map_err(|e| format!("截屏任务异常: {e}"))??;
 
     let bounds = captured.bounds;
+    let session_id = state.overlay_session_id.fetch_add(1, Ordering::SeqCst) + 1;
     {
         if let Ok(mut guard) = state.captured_screen.lock() {
             *guard = Some(captured);
@@ -412,8 +392,35 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
     let _ = app.run_on_main_thread(move || {
         let res = (|| -> Result<(), String> {
             let overlay = ensure_overlay_window(&app_ui)?;
-            let _ = overlay.set_position(PhysicalPosition::new(bounds.x, bounds.y));
-            let _ = overlay.set_size(PhysicalSize::new(bounds.width, bounds.height));
+            #[cfg(target_os = "windows")]
+            {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
+                };
+                if let Ok(raw_hwnd) = overlay.hwnd() {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            HWND(raw_hwnd.0),
+                            HWND_TOPMOST,
+                            bounds.x,
+                            bounds.y,
+                            bounds.width as i32,
+                            bounds.height as i32,
+                            SWP_NOACTIVATE,
+                        );
+                    }
+                } else {
+                    let _ = overlay.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+                    let _ = overlay.set_size(PhysicalSize::new(bounds.width, bounds.height));
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = overlay.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+                let _ = overlay.set_size(PhysicalSize::new(bounds.width, bounds.height));
+            }
+
             let _ = overlay.emit(
                 "overlay:activate",
                 OverlayActivatePayload {
@@ -421,6 +428,7 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
                     physical_height: bounds.height,
                 },
             );
+            let _ = session_id;
             Ok(())
         })();
         let _ = tx.send(res);
@@ -450,6 +458,7 @@ pub fn get_overlay_meta(state: State<'_, AppState>) -> Option<OverlayActivatePay
 /// eliminating the black flash on open.
 #[tauri::command]
 pub fn show_screenshot_overlay(app: AppHandle, state: State<'_, AppState>) {
+    let session = state.overlay_session_id.load(Ordering::SeqCst);
     let has_capture = state
         .captured_screen
         .lock()
@@ -458,9 +467,24 @@ pub fn show_screenshot_overlay(app: AppHandle, state: State<'_, AppState>) {
     if !has_capture {
         return;
     }
-    state.overlay_visible.store(true, Ordering::SeqCst);
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
+        // Re-verify session and capture on main thread to avoid showing after close_overlay_window
+        let Some(st) = app_ui.try_state::<AppState>() else {
+            return;
+        };
+        if st.overlay_session_id.load(Ordering::SeqCst) != session {
+            return;
+        }
+        let still_has = st
+            .captured_screen
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if !still_has {
+            return;
+        }
+        st.overlay_visible.store(true, Ordering::SeqCst);
         if let Some(overlay) = app_ui.get_webview_window("overlay") {
             let _ = overlay.show();
             let _ = overlay.set_focus();
@@ -525,7 +549,23 @@ pub fn save_config(
     }
 
     if prev_autostart != config.launch_at_startup {
-        security::set_launch_at_startup(config.launch_at_startup)?;
+        if let Err(err) = security::set_launch_at_startup(config.launch_at_startup) {
+            if shortcuts_changed || was_suspended {
+                let _ = shortcuts::reload_shortcuts(&app, &prev_shortcuts);
+            }
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = config::save_config(&app, &config) {
+        // Rollback side effects so disk, registry, and global shortcuts never diverge
+        if prev_autostart != config.launch_at_startup {
+            let _ = security::set_launch_at_startup(prev_autostart);
+        }
+        if shortcuts_changed || was_suspended {
+            let _ = shortcuts::reload_shortcuts(&app, &prev_shortcuts);
+        }
+        return Err(err);
     }
 
     let hook_enabled =
@@ -534,7 +574,6 @@ pub fn save_config(
         config.mouse_selection_translate && config.selection_mode == SelectionMode::Badge;
     let next_clip_watch = config.clipboard_watch;
 
-    config::save_config(&app, &config)?;
     {
         let mut guard = state
             .config
@@ -544,9 +583,8 @@ pub fn save_config(
     }
 
     mouse_hook::set_mouse_hook_enabled(app.clone(), hook_enabled);
-    if badge_enabled {
-        prewarm_trigger_window(app);
-    } else {
+    tray::sync_selection_menu_label(&app, hook_enabled);
+    if !badge_enabled {
         destroy_trigger_window(&app);
     }
     if !prev_clip_watch && next_clip_watch {
@@ -609,8 +647,7 @@ pub fn write_clipboard_text(
     state: State<'_, AppState>,
     text: String,
 ) -> Result<(), String> {
-    state.suppress_clipboard_watch.store(true, Ordering::SeqCst);
-    let _guard = SuppressGuard(&state.suppress_clipboard_watch);
+    let _guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
     app.clipboard()
         .write_text(text)
         .map_err(|e| format!("写入剪贴板失败: {e}"))?;
@@ -620,7 +657,8 @@ pub fn write_clipboard_text(
     Ok(())
 }
 
-/// Copies translated text, hides main window to return focus to previous app, and injects Ctrl+V.
+/// Copies translated text, hides main window to return focus to previous app, injects Ctrl+V,
+/// and restores previous clipboard text cleanly.
 #[tauri::command]
 pub async fn paste_text_to_active_window(
     app: AppHandle,
@@ -630,8 +668,8 @@ pub async fn paste_text_to_active_window(
     if text.trim().is_empty() {
         return Ok(());
     }
-    state.suppress_clipboard_watch.store(true, Ordering::SeqCst);
-    let _guard = SuppressGuard(&state.suppress_clipboard_watch);
+    let _guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
+    let previous_text = app.clipboard().read_text().ok();
     app.clipboard()
         .write_text(text)
         .map_err(|e| format!("写入剪贴板失败: {e}"))?;
@@ -639,15 +677,43 @@ pub async fn paste_text_to_active_window(
         .last_clipboard_seq
         .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
 
+    // Wait for main window hide on main thread so focus actually returns to the target app
+    let (hide_tx, hide_rx) = tokio::sync::oneshot::channel::<()>();
     let app_hide = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = app_hide.get_webview_window("main") {
             let _ = window.hide();
         }
+        let _ = hide_tx.send(());
     });
+    let _ = hide_rx.await;
 
-    tokio::time::sleep(Duration::from_millis(65)).await;
-    let _ = tokio::task::spawn_blocking(capture::simulate_paste_shortcut).await;
+    // Poll briefly until foreground is no longer SnapTrans (up to 150ms)
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if !capture::is_foreground_our_process() {
+            break;
+        }
+    }
+
+    let paste_res = tokio::task::spawn_blocking(capture::simulate_paste_shortcut)
+        .await
+        .map_err(|e| format!("回填任务异常: {e}"))?;
+
+    if let Err(err) = paste_res {
+        // Keep translated text in clipboard on UIPI failure so user can press Ctrl+V manually
+        return Err(format!("{err}，译文已复制到剪贴板，请手动 Ctrl+V 粘贴"));
+    }
+
+    // Restore original clipboard text after target app processes Ctrl+V
+    if let Some(prev) = previous_text {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = app.clipboard().write_text(prev);
+        state
+            .last_clipboard_seq
+            .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+    }
+
     Ok(())
 }
 
@@ -659,7 +725,10 @@ pub fn close_screenshot_overlay(app: AppHandle) {
 #[tauri::command]
 pub async fn open_screenshot_overlay(app: AppHandle) -> Result<(), String> {
     if let Err(err) = open_screenshot_overlay_async(app.clone()).await {
-        show_main_window(&app);
+        let app_show = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            show_main_window(&app_show);
+        });
         let _ = app.emit("snaptrans:error", err.clone());
         return Err(err);
     }
@@ -672,20 +741,10 @@ pub async fn capture_and_ocr(
     region: OcrRegion,
     copy_only: Option<bool>,
 ) -> Result<String, String> {
-    if let Some(state) = app.try_state::<AppState>() {
-        state.overlay_visible.store(false, Ordering::SeqCst);
-    }
-    let app_hide = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(overlay) = app_hide.get_webview_window("overlay") {
-            let _ = overlay.hide();
-            let _ = overlay.set_size(PhysicalSize::new(1, 1));
-            let _ = overlay.emit("overlay:clear", ());
-        }
-    });
-
     let captured = {
         let state = app.state::<AppState>();
+        state.overlay_session_id.fetch_add(1, Ordering::SeqCst);
+        state.overlay_visible.store(false, Ordering::SeqCst);
         let mut guard = state
             .captured_screen
             .lock()
@@ -693,9 +752,21 @@ pub async fn capture_and_ocr(
         guard.take()
     };
 
+    let app_hide = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(overlay) = app_hide.get_webview_window("overlay") {
+            let _ = overlay.hide();
+            // Destroy overlay WebView2 immediately after capture to reclaim ~25-40 MB idle RAM
+            let _ = overlay.destroy();
+        }
+    });
+
     let Some(captured) = captured else {
         let err = "截屏缓存已失效，请重新截图".to_string();
-        show_main_window(&app);
+        let app_show = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            show_main_window(&app_show);
+        });
         let _ = app.emit("snaptrans:error", err.clone());
         return Err(err);
     };
@@ -718,7 +789,10 @@ pub async fn capture_and_ocr(
         let (cropped, cw, ch) = captured.crop_bgra8(&region)?;
         let st = app_for_ocr.state::<AppState>();
 
-        if preferred_engine == OcrEngineKind::RapidOcr && st.rapid_ocr.is_installed(&app_for_ocr) {
+        if preferred_engine == OcrEngineKind::RapidOcr
+            && !st.updating.load(Ordering::SeqCst)
+            && st.rapid_ocr.is_installed(&app_for_ocr)
+        {
             match st
                 .rapid_ocr
                 .recognize_bgra8_blocking(&app_for_ocr, &cropped, cw, ch)
@@ -741,12 +815,12 @@ pub async fn capture_and_ocr(
         if let Ok(ref text) = ocr_res {
             if !text.trim().is_empty() {
                 let state = app.state::<AppState>();
-                state.suppress_clipboard_watch.store(true, Ordering::SeqCst);
-                let _guard = SuppressGuard(&state.suppress_clipboard_watch);
+                let _guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
                 let _ = app.clipboard().write_text(text.clone());
                 state
                     .last_clipboard_seq
                     .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+                let _ = app.emit("snaptrans:ocr-copied", text.chars().count());
                 return Ok(text.clone());
             }
         }
@@ -780,12 +854,14 @@ pub async fn capture_selection_text_inner(
 ) -> Result<String, String> {
     let state = app.state::<AppState>();
     if state
-        .suppress_clipboard_watch
-        .swap(true, Ordering::SeqCst)
+        .capture_selection_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
     {
         return Ok(String::new());
     }
-    let _suppress_guard = SuppressGuard(&state.suppress_clipboard_watch);
+    let _in_flight_guard = BoolResetGuard(&state.capture_selection_in_flight);
+    let _suppress_guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
 
     if from_mouse_hook {
         tokio::time::sleep(Duration::from_millis(35)).await;
@@ -796,7 +872,13 @@ pub async fn capture_selection_text_inner(
     let previous_text = app.clipboard().read_text().ok();
     let seq_before = capture::get_clipboard_sequence_number();
 
-    let _ = tokio::task::spawn_blocking(capture::simulate_copy_shortcut).await;
+    let copy_res = tokio::task::spawn_blocking(capture::simulate_copy_shortcut).await;
+    if let Ok(Err(err)) = copy_res {
+        if from_mouse_hook {
+            return Ok(String::new());
+        }
+        return Err(err);
+    }
 
     let mut changed = false;
     for _ in 0..16 {
@@ -888,11 +970,13 @@ pub async fn translate_text_stream(
             .ok_or_else(|| format!("未找到翻译引擎: {provider_id}"))?
     };
 
-    // Abort any previous in-flight translation so old SSE/local-LLM slots are freed immediately
-    if let Ok(mut guard) = state.active_translation.lock() {
-        if let Some((_, old_handle)) = guard.take() {
-            old_handle.abort();
-        }
+    // Abort previous and register new task under a single lock acquisition so concurrent calls never leak orphans
+    let mut guard = state
+        .active_translation
+        .lock()
+        .map_err(|e| format!("翻译任务锁异常: {e}"))?;
+    if let Some((_, old_handle)) = guard.take() {
+        old_handle.abort();
     }
 
     let req_id_clone = request_id.clone();
@@ -900,10 +984,7 @@ pub async fn translate_text_stream(
         providers::translate_stream(app, provider, req_id_clone, text, source_lang, target_lang)
             .await;
     });
-
-    if let Ok(mut guard) = state.active_translation.lock() {
-        *guard = Some((request_id, join_handle.abort_handle()));
-    }
+    *guard = Some((request_id, join_handle.abort_handle()));
 
     Ok(())
 }
@@ -967,15 +1048,18 @@ pub async fn delete_local_hunyuan_model(app: AppHandle) -> Result<LocalLlmStatus
         .map_err(|e| format!("删除混元模型异常: {e}"))?
 }
 
-#[tauri::command]
-pub async fn trigger_selection_from_badge(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
+pub async fn trigger_selection_from_badge_inner(app: AppHandle) -> Result<String, String> {
     hide_trigger_badge(&app);
-    let anchor = state.badge_anchor.lock().ok().and_then(|g| *g);
+    let anchor = app
+        .try_state::<AppState>()
+        .and_then(|s| s.badge_anchor.lock().ok().and_then(|g| *g));
     tokio::time::sleep(Duration::from_millis(20)).await;
     capture_selection_text_inner(app, true, anchor).await
+}
+
+#[tauri::command]
+pub async fn trigger_selection_from_badge(app: AppHandle) -> Result<String, String> {
+    trigger_selection_from_badge_inner(app).await
 }
 
 #[tauri::command]

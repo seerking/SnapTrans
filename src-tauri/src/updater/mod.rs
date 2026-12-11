@@ -72,11 +72,28 @@ pub async fn check_for_update(app: &AppHandle) -> Result<UpdateInfo, String> {
     }
 }
 
-struct UpdateFlagGuard;
+struct UpdateFlagGuard {
+    app: AppHandle,
+}
 impl Drop for UpdateFlagGuard {
     fn drop(&mut self) {
         UPDATE_DOWNLOAD_IN_PROGRESS.store(false, Ordering::SeqCst);
+        if let Some(state) = self.app.try_state::<AppState>() {
+            state.updating.store(false, Ordering::SeqCst);
+        }
     }
+}
+
+fn emit_update_error(app: &AppHandle) {
+    let _ = app.emit(
+        "update:progress",
+        UpdateProgressEvent {
+            downloaded: 0,
+            total: 0,
+            percent: 0,
+            status: "error".into(),
+        },
+    );
 }
 
 pub async fn download_and_install(
@@ -90,7 +107,26 @@ pub async fn download_and_install(
     {
         return Err("更新正在下载中，请勿重复点击".into());
     }
-    let _guard = UpdateFlagGuard;
+    let _guard = UpdateFlagGuard { app: app.clone() };
+
+    let updater = app
+        .updater()
+        .map_err(|e| {
+            emit_update_error(&app);
+            format!("初始化更新器失败: {e}")
+        })?;
+
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| {
+            emit_update_error(&app);
+            format!("检查更新失败: {e}")
+        })?
+        .ok_or_else(|| {
+            emit_update_error(&app);
+            "当前已是最新版本".to_string()
+        })?;
 
     let _ = app.emit(
         "update:progress",
@@ -102,16 +138,6 @@ pub async fn download_and_install(
         },
     );
 
-    let updater = app
-        .updater()
-        .map_err(|e| format!("初始化更新器失败: {e}"))?;
-
-    let update = updater
-        .check()
-        .await
-        .map_err(|e| format!("检查更新失败: {e}"))?
-        .ok_or_else(|| "当前已是最新版本".to_string())?;
-
     let downloaded_acc = AtomicU64::new(0);
     let last_percent = AtomicU8::new(0);
     let app_for_progress = app.clone();
@@ -120,8 +146,9 @@ pub async fn download_and_install(
     update
         .download_and_install(
             move |chunk_length, content_length| {
-                let downloaded =
-                    downloaded_acc.fetch_add(chunk_length as u64, Ordering::SeqCst) + chunk_length as u64;
+                let downloaded = downloaded_acc
+                    .fetch_add(chunk_length as u64, Ordering::SeqCst)
+                    + chunk_length as u64;
                 let total = content_length.unwrap_or(0);
                 let percent = if total > 0 {
                     ((downloaded * 100) / total).min(100) as u8
@@ -153,15 +180,24 @@ pub async fn download_and_install(
                     },
                 );
 
-                // Explicitly stop local sidecar processes before updater restarts the app
+                // Block new sidecar launches and stop running sidecars before installer overwrites files
                 if let Some(state) = app_for_finish.try_state::<AppState>() {
+                    state.updating.store(true, Ordering::SeqCst);
                     state.local_llm.stop();
                     state.rapid_ocr.stop();
                 }
             },
         )
         .await
-        .map_err(|e| format!("下载并安装更新失败: {e}"))?;
+        .map_err(|e| {
+            emit_update_error(&app);
+            format!("下载并安装更新失败: {e}")
+        })?;
 
+    // On Windows NSIS passive mode, tauri-plugin-updater hands off process exit/relaunch to the installer
+    #[cfg(not(target_os = "windows"))]
     app.restart();
+
+    #[cfg(target_os = "windows")]
+    Ok(())
 }

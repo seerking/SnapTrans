@@ -6,13 +6,13 @@ use tauri::{
 };
 
 use crate::commands::{
-    destroy_trigger_window, open_screenshot_overlay, prewarm_trigger_window, show_main_window,
-    toggle_main_window, AppState,
+    destroy_trigger_window, open_screenshot_overlay, show_main_window, toggle_main_window,
+    AppState,
 };
 use crate::config::{self, SelectionMode};
 use crate::mouse_hook;
 
-fn selection_menu_label(enabled: bool) -> &'static str {
+pub fn selection_menu_label(enabled: bool) -> &'static str {
     if enabled {
         "暂停鼠标划词"
     } else {
@@ -20,10 +20,24 @@ fn selection_menu_label(enabled: bool) -> &'static str {
     }
 }
 
+pub fn sync_selection_menu_label(app: &AppHandle, enabled: bool) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(guard) = state.tray_toggle_sel_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_text(selection_menu_label(enabled));
+            }
+        }
+    }
+}
+
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let initial_sel = app
         .try_state::<AppState>()
-        .and_then(|s| s.config.lock().ok().map(|c| c.mouse_selection_translate))
+        .and_then(|s| {
+            s.config.lock().ok().map(|c| {
+                c.mouse_selection_translate && c.selection_mode != SelectionMode::ShortcutOnly
+            })
+        })
         .unwrap_or(true);
 
     let show_item = MenuItem::with_id(app, "show", "显示 / 隐藏悬浮窗", true, None::<&str>)?;
@@ -36,6 +50,12 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?);
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = state.tray_toggle_sel_item.lock() {
+            *guard = Some(Arc::clone(&toggle_sel_item));
+        }
+    }
+
     let settings_item = MenuItem::with_id(app, "settings", "打开设置", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 SnapTrans", true, None::<&str>)?;
@@ -70,7 +90,9 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         let Ok(mut guard) = state.config.lock() else {
                             return;
                         };
-                        guard.mouse_selection_translate = !guard.mouse_selection_translate;
+                        let currently_active = guard.mouse_selection_translate
+                            && guard.selection_mode != SelectionMode::ShortcutOnly;
+                        guard.mouse_selection_translate = !currently_active;
                         if guard.mouse_selection_translate
                             && guard.selection_mode == SelectionMode::ShortcutOnly
                         {
@@ -78,18 +100,18 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         }
                         guard.clone()
                     };
-                    let _ = config::save_config(app, &next_cfg);
+                    let app_save = app.clone();
+                    let cfg_save = next_cfg.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = config::save_config(&app_save, &cfg_save);
+                    });
                     let hook_on = next_cfg.mouse_selection_translate
                         && next_cfg.selection_mode != SelectionMode::ShortcutOnly;
                     mouse_hook::set_mouse_hook_enabled(app.clone(), hook_on);
-                    if hook_on && next_cfg.selection_mode == SelectionMode::Badge {
-                        prewarm_trigger_window(app.clone());
-                    } else {
+                    if !(hook_on && next_cfg.selection_mode == SelectionMode::Badge) {
                         destroy_trigger_window(app);
                     }
-                    let _ = toggle_sel_for_cb.set_text(selection_menu_label(
-                        next_cfg.mouse_selection_translate,
-                    ));
+                    let _ = toggle_sel_for_cb.set_text(selection_menu_label(hook_on));
                     let _ = app.emit_to("main", "config:updated", next_cfg);
                 }
             }

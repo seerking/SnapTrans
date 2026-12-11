@@ -60,6 +60,22 @@ function mapCodeToTauriKey(code: string): string | null {
   return specialMap[code] ?? null;
 }
 
+let activeRecorderCount = 0;
+
+async function acquireSuspend(): Promise<void> {
+  activeRecorderCount += 1;
+  if (activeRecorderCount === 1) {
+    await suspendShortcuts().catch(() => {});
+  }
+}
+
+async function releaseSuspend(shouldResume: boolean): Promise<void> {
+  activeRecorderCount = Math.max(0, activeRecorderCount - 1);
+  if (activeRecorderCount === 0 && shouldResume) {
+    await resumeShortcuts().catch(() => {});
+  }
+}
+
 export function ShortcutRecorder({
   label,
   value,
@@ -70,21 +86,25 @@ export function ShortcutRecorder({
   const [error, setError] = useState<string | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const recordingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
   const stopRecording = async (shouldResume: boolean) => {
+    if (!recordingRef.current) return;
     recordingRef.current = false;
     setRecording(false);
     setPreview("");
-    if (shouldResume) {
-      await resumeShortcuts().catch(() => {});
-    }
+    await releaseSuspend(shouldResume);
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (recordingRef.current) {
         recordingRef.current = false;
-        void resumeShortcuts().catch(() => {});
+        void releaseSuspend(true);
       }
     };
   }, []);
@@ -102,11 +122,22 @@ export function ShortcutRecorder({
         return;
       }
 
-      if (e.code === "Backspace" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      if (
+        e.code === "Backspace" &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey
+      ) {
         setError(null);
-        const unchanged = value === "";
-        await onChange("");
-        await stopRecording(unchanged);
+        try {
+          const unchanged = value === "";
+          await onChangeRef.current("");
+          await stopRecording(unchanged);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err));
+          await stopRecording(true);
+        }
         return;
       }
 
@@ -137,7 +168,7 @@ export function ShortcutRecorder({
       setError(null);
       try {
         const unchanged = combo === value;
-        await onChange(combo);
+        await onChangeRef.current(combo);
         await stopRecording(unchanged);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -147,12 +178,16 @@ export function ShortcutRecorder({
 
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [recording, onChange, value]);
+  }, [recording, value]);
 
   const startRecording = async () => {
+    if (recordingRef.current) return;
     setError(null);
     recordingRef.current = true;
-    await suspendShortcuts().catch(() => {});
+    await acquireSuspend();
+    if (!mountedRef.current || !recordingRef.current) {
+      return;
+    }
     setRecording(true);
     btnRef.current?.focus();
   };
@@ -172,7 +207,7 @@ export function ShortcutRecorder({
             }
           }}
           onBlur={() => {
-            if (recording) {
+            if (recordingRef.current) {
               void stopRecording(true);
             }
           }}
@@ -192,9 +227,14 @@ export function ShortcutRecorder({
         {!recording && value && (
           <button
             type="button"
-            onClick={(e) => {
+            onClick={async (e) => {
               e.stopPropagation();
-              void onChange("");
+              setError(null);
+              try {
+                await onChangeRef.current("");
+              } catch (err) {
+                setError(err instanceof Error ? err.message : String(err));
+              }
             }}
             title="清除快捷键"
             className="ml-1 rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-600 dark:hover:bg-slate-700"

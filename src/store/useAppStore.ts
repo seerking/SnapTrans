@@ -7,6 +7,7 @@ import {
   type ProviderConfig,
   type RapidOcrProgressEvent,
   type RapidOcrStatus,
+  type SettingsTab,
   type TranslateChunkEvent,
   type UpdateInfo,
   type UpdateProgressEvent,
@@ -30,6 +31,7 @@ import {
   stopLocalHunyuan,
   stopRapidOcr,
 } from "../services/tauri";
+import { unwrapOcrLines } from "../utils/format";
 
 export type ActiveView = "translator" | "settings";
 
@@ -76,6 +78,10 @@ function persistHistory(items: HistoryItem[]): void {
 function isPredominantlyChinese(text: string): boolean {
   const cleaned = text.replace(/\s+/g, "");
   if (!cleaned.length) return false;
+  // Japanese (Hiragana/Katakana) or Korean (Hangul) takes priority so Kanji-heavy Japanese isn't misclassified as Chinese
+  if (/[\u3040-\u30ff\uac00-\ud7af]/.test(cleaned)) {
+    return false;
+  }
   let cjk = 0;
   for (const ch of cleaned) {
     const code = ch.codePointAt(0) ?? 0;
@@ -89,10 +95,29 @@ function isPredominantlyChinese(text: string): boolean {
   return cjk / cleaned.length > 0.35;
 }
 
+// Shared idempotent init promise so cold-start incoming text waits for real config
+let initPromise: Promise<void> | null = null;
+
+// rAF delta coalescing buffer to reduce React re-renders during high-speed local LLM streaming
+let pendingDeltaReqId: string | null = null;
+let pendingDeltaText = "";
+let pendingDeltaRafId: number | null = null;
+
+function clearPendingDelta() {
+  if (pendingDeltaRafId !== null && typeof cancelAnimationFrame !== "undefined") {
+    cancelAnimationFrame(pendingDeltaRafId);
+  }
+  pendingDeltaRafId = null;
+  pendingDeltaReqId = null;
+  pendingDeltaText = "";
+}
+
 interface AppState {
   config: AppConfig;
   configLoaded: boolean;
   activeView: ActiveView;
+  settingsTab: SettingsTab;
+  historyOpen: boolean;
   pinned: boolean;
   sourceText: string;
   translatedText: string;
@@ -101,6 +126,7 @@ interface AppState {
   isTranslating: boolean;
   errorMessage: string | null;
   activeRequestId: string | null;
+  activeRequestSourceText: string | null;
 
   history: HistoryItem[];
   historyIndex: number;
@@ -122,7 +148,9 @@ interface AppState {
 
   init: () => Promise<void>;
   syncConfig: (config: AppConfig) => void;
-  setActiveView: (view: ActiveView) => void;
+  setActiveView: (view: ActiveView, tab?: SettingsTab) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
+  setHistoryOpen: (open: boolean) => void;
   togglePinned: () => Promise<void>;
   setSourceText: (text: string) => void;
   setSourceLang: (lang: string) => Promise<void>;
@@ -132,7 +160,7 @@ interface AppState {
   updateConfig: (partial: Partial<AppConfig>) => Promise<void>;
   upsertProvider: (provider: ProviderConfig) => Promise<void>;
   removeProvider: (providerId: string) => Promise<void>;
-  translate: (overrideText?: string) => Promise<void>;
+  translate: (overrideText?: string, fromIncoming?: boolean) => Promise<void>;
   stopTranslation: () => Promise<void>;
   handleChunkEvent: (event: TranslateChunkEvent) => void;
   setErrorMessage: (message: string | null) => void;
@@ -163,492 +191,646 @@ interface AppState {
 
 const initialHistory = loadPersistedHistory();
 
-export const useAppStore = create<AppState>((set, get) => ({
-  config: DEFAULT_CONFIG,
-  configLoaded: false,
-  activeView: "translator",
-  pinned: false,
-  sourceText: "",
-  translatedText: "",
-  effectiveTargetLang: null,
-  autoFlippedLabel: null,
-  isTranslating: false,
-  errorMessage: null,
-  activeRequestId: null,
-
-  history: initialHistory,
-  historyIndex: initialHistory.length - 1,
-
-  updateInfo: null,
-  checkingUpdate: false,
-  updateProgress: null,
-  updateError: null,
-
-  localLlmStatus: null,
-  localLlmBusy: false,
-  localLlmProgress: null,
-  localLlmError: null,
-
-  rapidOcrStatus: null,
-  rapidOcrBusy: false,
-  rapidOcrProgress: null,
-  rapidOcrError: null,
-
-  init: async () => {
-    const config = await loadConfig();
-    set({ config, configLoaded: true });
-    void get().refreshLocalLlmStatus();
-    void get().refreshRapidOcrStatus();
-    void get().checkForUpdates(true);
-  },
-
-  syncConfig: (config) => set({ config }),
-
-  setActiveView: (view) => {
-    set({ activeView: view });
+export const useAppStore = create<AppState>((set, get) => {
+  const syncAutoHideSuspended = () => {
     const st = get();
     const keepVisible =
-      view === "settings" ||
+      st.activeView === "settings" ||
       st.localLlmBusy ||
       st.rapidOcrBusy ||
       Boolean(st.updateProgress);
-    void setAutoHideSuspended(keepVisible);
-  },
+    void setAutoHideSuspended(keepVisible).catch(() => {});
+  };
 
-  togglePinned: async () => {
-    const next = !get().pinned;
-    set({ pinned: next });
-    await setAlwaysOnTop(next);
-  },
+  return {
+    config: DEFAULT_CONFIG,
+    configLoaded: false,
+    activeView: "translator",
+    settingsTab: "offline",
+    historyOpen: false,
+    pinned: false,
+    sourceText: "",
+    translatedText: "",
+    effectiveTargetLang: null,
+    autoFlippedLabel: null,
+    isTranslating: false,
+    errorMessage: null,
+    activeRequestId: null,
+    activeRequestSourceText: null,
 
-  setSourceText: (text) => set({ sourceText: text, errorMessage: null }),
+    history: initialHistory,
+    // Sentinel `history.length` means "not viewing a past entry yet", so Prev lands on the newest entry
+    historyIndex: initialHistory.length,
 
-  setSourceLang: async (lang) => {
-    const next = { ...get().config, sourceLang: lang };
-    await saveConfig(next);
-    set({ config: next });
-  },
+    updateInfo: null,
+    checkingUpdate: false,
+    updateProgress: null,
+    updateError: null,
 
-  setTargetLang: async (lang) => {
-    const next = { ...get().config, targetLang: lang };
-    await saveConfig(next);
-    set({ config: next });
-    if (get().sourceText.trim()) {
-      void get().translate();
-    }
-  },
+    localLlmStatus: null,
+    localLlmBusy: false,
+    localLlmProgress: null,
+    localLlmError: null,
 
-  swapLanguages: async () => {
-    const { sourceLang, targetLang } = get().config;
-    const nextSource = targetLang;
-    const nextTarget =
-      sourceLang === "auto"
-        ? targetLang.startsWith("zh")
-          ? "en"
-          : "zh-CN"
-        : sourceLang;
-    const next = {
-      ...get().config,
-      sourceLang: nextSource,
-      targetLang: nextTarget,
-    };
-    await saveConfig(next);
-    set({ config: next });
-    if (get().sourceText.trim()) {
-      void get().translate();
-    }
-  },
+    rapidOcrStatus: null,
+    rapidOcrBusy: false,
+    rapidOcrProgress: null,
+    rapidOcrError: null,
 
-  setActiveProvider: async (providerId, autoTranslate = true) => {
-    const next = { ...get().config, activeProviderId: providerId };
-    await saveConfig(next);
-    set({ config: next, errorMessage: null });
-    if (autoTranslate && get().sourceText.trim()) {
-      void get().translate();
-    }
-  },
+    init: async () => {
+      if (get().configLoaded) return;
+      if (initPromise) return initPromise;
+      initPromise = (async () => {
+        try {
+          const loaded = await loadConfig();
+          set({
+            config: {
+              ...DEFAULT_CONFIG,
+              ...loaded,
+              excludedApps: loaded.excludedApps ?? [],
+              autoUnwrapLines: loaded.autoUnwrapLines ?? false,
+            },
+            configLoaded: true,
+          });
+        } catch {
+          set({ configLoaded: true });
+        }
+        void get().refreshLocalLlmStatus();
+        void get().refreshRapidOcrStatus();
+        void get().checkForUpdates(true);
+      })();
+      return initPromise;
+    },
 
-  updateConfig: async (partial) => {
-    const prev = get().config;
-    const next = { ...prev, ...partial };
-    try {
+    syncConfig: (config) =>
+      set({
+        config: {
+          ...DEFAULT_CONFIG,
+          ...config,
+          excludedApps: config.excludedApps ?? [],
+          autoUnwrapLines: config.autoUnwrapLines ?? false,
+        },
+        configLoaded: true,
+      }),
+
+    setActiveView: (view, tab) => {
+      set((s) => ({
+        activeView: view,
+        settingsTab: tab ?? s.settingsTab,
+        historyOpen: view === "settings" ? false : s.historyOpen,
+      }));
+      syncAutoHideSuspended();
+    },
+
+    setSettingsTab: (tab) => set({ settingsTab: tab }),
+    setHistoryOpen: (open) => set({ historyOpen: open }),
+
+    togglePinned: async () => {
+      const next = !get().pinned;
+      set({ pinned: next });
+      try {
+        await setAlwaysOnTop(next);
+      } catch {
+        set({ pinned: !next });
+      }
+    },
+
+    setSourceText: (text) => set({ sourceText: text, errorMessage: null }),
+
+    setSourceLang: async (lang) => {
+      const next = { ...get().config, sourceLang: lang };
       await saveConfig(next);
       set({ config: next });
-    } catch (err) {
-      set({ config: prev });
-      throw err;
-    }
-  },
+    },
 
-  upsertProvider: async (provider) => {
-    const prev = get().config.providers;
-    const exists = prev.some((p) => p.id === provider.id);
-    const providers = exists
-      ? prev.map((p) => (p.id === provider.id ? provider : p))
-      : [...prev, provider];
-    const next = { ...get().config, providers };
-    await saveConfig(next);
-    set({ config: next, errorMessage: null });
-  },
+    setTargetLang: async (lang) => {
+      const next = { ...get().config, targetLang: lang };
+      await saveConfig(next);
+      set({ config: next });
+      if (get().sourceText.trim()) {
+        void get().translate();
+      }
+    },
 
-  removeProvider: async (providerId) => {
-    const providers = get().config.providers.filter((p) => p.id !== providerId);
-    const activeProviderId =
-      get().config.activeProviderId === providerId
-        ? providers[0]?.id ?? ""
-        : get().config.activeProviderId;
-    const next = { ...get().config, providers, activeProviderId };
-    await saveConfig(next);
-    set({ config: next });
-  },
+    swapLanguages: async () => {
+      const { sourceLang, targetLang } = get().config;
+      const nextSource = targetLang;
+      const nextTarget =
+        sourceLang === "auto"
+          ? targetLang.startsWith("zh")
+            ? "en"
+            : "zh-CN"
+          : sourceLang;
+      const next = {
+        ...get().config,
+        sourceLang: nextSource,
+        targetLang: nextTarget,
+      };
+      await saveConfig(next);
+      set({ config: next });
+      if (get().sourceText.trim()) {
+        void get().translate();
+      }
+    },
 
-  translate: async (overrideText) => {
-    const text = (overrideText ?? get().sourceText).trim();
-    if (!text) return;
+    setActiveProvider: async (providerId, autoTranslate = true) => {
+      const next = { ...get().config, activeProviderId: providerId };
+      await saveConfig(next);
+      set({ config: next, errorMessage: null });
+      if (autoTranslate && get().sourceText.trim()) {
+        void get().translate();
+      }
+    },
 
-    const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const { sourceLang, targetLang, activeProviderId } = get().config;
+    updateConfig: async (partial) => {
+      const prev = get().config;
+      const next = { ...prev, ...partial };
+      try {
+        await saveConfig(next);
+        set({ config: next });
+      } catch (err) {
+        set({ config: prev });
+        throw err;
+      }
+    },
 
-    // Smart auto-flip: when source is auto, text is predominantly Chinese, and target is Chinese -> flip to English
-    let resolvedTarget = targetLang;
-    let autoFlippedLabel: string | null = null;
-    if (
-      sourceLang === "auto" &&
-      targetLang.startsWith("zh") &&
-      isPredominantlyChinese(text)
-    ) {
-      resolvedTarget = "en";
-      autoFlippedLabel = "自动: 中 → 英";
-    }
+    upsertProvider: async (provider) => {
+      const prev = get().config.providers;
+      const exists = prev.some((p) => p.id === provider.id);
+      const providers = exists
+        ? prev.map((p) => (p.id === provider.id ? provider : p))
+        : [...prev, provider];
+      const next = { ...get().config, providers };
+      await saveConfig(next);
+      set({ config: next, errorMessage: null });
+    },
 
-    set({
-      sourceText: overrideText ?? get().sourceText,
-      translatedText: "",
-      effectiveTargetLang: resolvedTarget,
-      autoFlippedLabel,
-      isTranslating: true,
-      errorMessage: null,
-      activeRequestId: requestId,
-    });
+    removeProvider: async (providerId) => {
+      const providers = get().config.providers.filter((p) => p.id !== providerId);
+      const activeProviderId =
+        get().config.activeProviderId === providerId
+          ? providers[0]?.id ?? ""
+          : get().config.activeProviderId;
+      const next = { ...get().config, providers, activeProviderId };
+      await saveConfig(next);
+      set({ config: next });
+    },
 
-    try {
-      await requestTranslation({
-        requestId,
-        text,
-        sourceLang,
-        targetLang: resolvedTarget,
-        providerId: activeProviderId,
-      });
-    } catch (err) {
-      if (get().activeRequestId !== requestId) return;
-      set({
-        isTranslating: false,
-        errorMessage: err instanceof Error ? err.message : String(err),
-      });
-    }
-  },
-
-  stopTranslation: async () => {
-    const reqId = get().activeRequestId;
-    set({ isTranslating: false, activeRequestId: null });
-    await cancelTranslation(reqId ?? undefined);
-  },
-
-  handleChunkEvent: (event) => {
-    if (event.requestId !== get().activeRequestId) return;
-
-    if (event.error) {
-      set({
-        isTranslating: false,
-        errorMessage: event.error,
-      });
-      return;
-    }
-
-    set((state) => {
-      const nextTranslated = state.translatedText + event.delta;
-      let nextHistory = state.history;
-      let nextIndex = state.historyIndex;
-
-      if (event.done && nextTranslated.trim() && state.sourceText.trim()) {
-        const entry: HistoryItem = {
-          sourceText: state.sourceText,
-          translatedText: nextTranslated,
-          targetLang: state.effectiveTargetLang ?? state.config.targetLang,
-        };
-        const deduped = state.history.filter(
-          (h) =>
-            !(
-              h.sourceText === entry.sourceText &&
-              h.targetLang === entry.targetLang
-            )
-        );
-        nextHistory = [...deduped, entry].slice(-MAX_HISTORY_ITEMS);
-        nextIndex = nextHistory.length - 1;
-        persistHistory(nextHistory);
+    translate: async (overrideText, fromIncoming = false) => {
+      if (!get().configLoaded) {
+        await get().init();
       }
 
-      return {
-        translatedText: nextTranslated,
-        isTranslating: !event.done,
-        history: nextHistory,
-        historyIndex: nextIndex,
+      let rawSource = overrideText ?? get().sourceText;
+      if (fromIncoming && get().config.autoUnwrapLines) {
+        rawSource = unwrapOcrLines(rawSource);
+      }
+      const text = rawSource.trim();
+      if (!text) return;
+
+      clearPendingDelta();
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const { sourceLang, targetLang, activeProviderId } = get().config;
+
+      // Smart auto-flip: when source is auto, text is predominantly Chinese, and target is Chinese -> flip to English
+      let resolvedTarget = targetLang;
+      let autoFlippedLabel: string | null = null;
+      if (
+        sourceLang === "auto" &&
+        targetLang.startsWith("zh") &&
+        isPredominantlyChinese(text)
+      ) {
+        resolvedTarget = "en";
+        autoFlippedLabel = "自动: 中 → 英";
+      }
+
+      set({
+        sourceText: rawSource,
+        translatedText: "",
+        effectiveTargetLang: resolvedTarget,
+        autoFlippedLabel,
+        isTranslating: true,
+        errorMessage: null,
+        activeRequestId: requestId,
+        activeRequestSourceText: rawSource,
+      });
+
+      try {
+        await requestTranslation({
+          requestId,
+          text,
+          sourceLang,
+          targetLang: resolvedTarget,
+          providerId: activeProviderId,
+        });
+      } catch (err) {
+        if (get().activeRequestId !== requestId) return;
+        set({
+          isTranslating: false,
+          activeRequestId: null,
+          activeRequestSourceText: null,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+
+    stopTranslation: async () => {
+      clearPendingDelta();
+      const reqId = get().activeRequestId;
+      set({
+        isTranslating: false,
+        activeRequestId: null,
+        activeRequestSourceText: null,
+      });
+      await cancelTranslation(reqId ?? undefined).catch(() => {});
+    },
+
+    handleChunkEvent: (event) => {
+      if (event.requestId !== get().activeRequestId) return;
+
+      if (event.error) {
+        clearPendingDelta();
+        set({
+          isTranslating: false,
+          activeRequestId: null,
+          activeRequestSourceText: null,
+          errorMessage: event.error,
+        });
+        return;
+      }
+
+      const flushNow = (extraDelta: string, done: boolean) => {
+        set((state) => {
+          if (state.activeRequestId !== event.requestId) return state;
+          const nextTranslated = state.translatedText + extraDelta;
+          let nextHistory = state.history;
+          let nextIndex = state.historyIndex;
+
+          const snapshotSource = (
+            state.activeRequestSourceText ?? state.sourceText
+          ).trim();
+          if (done && nextTranslated.trim() && snapshotSource) {
+            const entry: HistoryItem = {
+              sourceText: state.activeRequestSourceText ?? state.sourceText,
+              translatedText: nextTranslated,
+              targetLang: state.effectiveTargetLang ?? state.config.targetLang,
+            };
+            const deduped = state.history.filter(
+              (h) =>
+                !(
+                  h.sourceText === entry.sourceText &&
+                  h.targetLang === entry.targetLang
+                )
+            );
+            nextHistory = [...deduped, entry].slice(-MAX_HISTORY_ITEMS);
+            nextIndex = nextHistory.length - 1;
+            persistHistory(nextHistory);
+          }
+
+          return {
+            translatedText: nextTranslated,
+            isTranslating: !done,
+            activeRequestId: done ? null : state.activeRequestId,
+            activeRequestSourceText: done ? null : state.activeRequestSourceText,
+            history: nextHistory,
+            historyIndex: nextIndex,
+          };
+        });
       };
-    });
-  },
 
-  setErrorMessage: (message) => {
-    if (message === null) {
-      set({ errorMessage: null });
-      return;
-    }
-    set({
-      errorMessage: message,
-      isTranslating: false,
-    });
-    get().setActiveView("translator");
-  },
+      if (event.done) {
+        const buffered =
+          pendingDeltaReqId === event.requestId ? pendingDeltaText : "";
+        clearPendingDelta();
+        flushNow(buffered + event.delta, true);
+        return;
+      }
 
-  clear: () => {
-    const reqId = get().activeRequestId;
-    void cancelTranslation(reqId ?? undefined);
-    set({
-      sourceText: "",
-      translatedText: "",
-      autoFlippedLabel: null,
-      errorMessage: null,
-      isTranslating: false,
-      activeRequestId: null,
-    });
-  },
+      if (typeof requestAnimationFrame === "undefined") {
+        flushNow(event.delta, false);
+        return;
+      }
 
-  navigateHistory: (delta) => {
-    const { history, historyIndex } = get();
-    if (!history.length) return;
-    const nextIdx = Math.max(0, Math.min(history.length - 1, historyIndex + delta));
-    get().selectHistoryItem(nextIdx);
-  },
+      if (pendingDeltaReqId !== event.requestId) {
+        clearPendingDelta();
+        pendingDeltaReqId = event.requestId;
+      }
+      pendingDeltaText += event.delta;
+      if (pendingDeltaRafId === null) {
+        const reqId = event.requestId;
+        pendingDeltaRafId = requestAnimationFrame(() => {
+          const textToFlush = pendingDeltaReqId === reqId ? pendingDeltaText : "";
+          pendingDeltaRafId = null;
+          pendingDeltaText = "";
+          if (textToFlush) {
+            flushNow(textToFlush, false);
+          }
+        });
+      }
+    },
 
-  selectHistoryItem: (index) => {
-    const { history, activeRequestId } = get();
-    const item = history[index];
-    if (!item) return;
-    if (activeRequestId) {
-      void cancelTranslation(activeRequestId);
-    }
-    set({
-      historyIndex: index,
-      sourceText: item.sourceText,
-      translatedText: item.translatedText,
-      autoFlippedLabel: null,
-      activeRequestId: null,
-      errorMessage: null,
-      isTranslating: false,
-    });
-  },
-
-  clearHistory: () => {
-    persistHistory([]);
-    set({ history: [], historyIndex: -1 });
-  },
-
-  checkForUpdates: async (silent = false) => {
-    if (get().checkingUpdate) return;
-    set({ checkingUpdate: true, updateError: silent ? get().updateError : null });
-    try {
-      const info = await checkUpdate();
-      set({ updateInfo: info, checkingUpdate: false });
-    } catch (err) {
+    setErrorMessage: (message) => {
+      if (message === null) {
+        set({ errorMessage: null });
+        return;
+      }
+      clearPendingDelta();
+      const prevReq = get().activeRequestId;
+      if (prevReq) {
+        void cancelTranslation(prevReq).catch(() => {});
+      }
       set({
-        checkingUpdate: false,
-        updateError: silent ? null : err instanceof Error ? err.message : String(err),
+        errorMessage: message,
+        isTranslating: false,
+        activeRequestId: null,
+        activeRequestSourceText: null,
       });
-    }
-  },
+      get().setActiveView("translator");
+    },
 
-  installUpdate: async () => {
-    const info = get().updateInfo;
-    if (!info?.downloadUrl || !info.assetName || get().updateProgress) return;
-    set({
-      updateError: null,
-      updateProgress: { downloaded: 0, total: 0, percent: 0, status: "downloading" },
-    });
-    void setAutoHideSuspended(true);
-    try {
-      await downloadAndInstallUpdate(info.downloadUrl, info.assetName);
-    } catch (err) {
-      set({
-        updateProgress: null,
-        updateError: err instanceof Error ? err.message : String(err),
-      });
-      const st = get();
-      void setAutoHideSuspended(
-        st.activeView === "settings" || st.localLlmBusy || st.rapidOcrBusy
+    clear: () => {
+      clearPendingDelta();
+      const reqId = get().activeRequestId;
+      void cancelTranslation(reqId ?? undefined).catch(() => {});
+      set((state) => ({
+        sourceText: "",
+        translatedText: "",
+        autoFlippedLabel: null,
+        errorMessage: null,
+        isTranslating: false,
+        activeRequestId: null,
+        activeRequestSourceText: null,
+        historyIndex: state.history.length,
+      }));
+    },
+
+    navigateHistory: (delta) => {
+      const { history, historyIndex } = get();
+      if (!history.length) return;
+      const nextIdx = Math.max(
+        0,
+        Math.min(history.length - 1, historyIndex + delta)
       );
-    }
-  },
+      get().selectHistoryItem(nextIdx);
+    },
 
-  setUpdateProgress: (progress) => set({ updateProgress: progress }),
-
-  refreshLocalLlmStatus: async () => {
-    try {
-      const st = await getLocalLlmStatus();
-      set({ localLlmStatus: st });
-    } catch {
-      // ignore in browser preview
-    }
-  },
-
-  installHunyuan: async (mirror) => {
-    if (get().localLlmBusy) return;
-    set({
-      localLlmBusy: true,
-      localLlmError: null,
-      localLlmProgress: {
-        stage: "runtime",
-        downloaded: 0,
-        total: 0,
-        percent: 0,
-        message: "正在初始化下载...",
-      },
-    });
-    void setAutoHideSuspended(true);
-    try {
-      const st = await installLocalHunyuan(mirror);
-      set({ localLlmStatus: st, localLlmProgress: null, localLlmBusy: false });
-      await get().setActiveProvider("hunyuan-local", false);
-    } catch (err) {
+    selectHistoryItem: (index) => {
+      const { history, activeRequestId } = get();
+      const item = history[index];
+      if (!item) return;
+      clearPendingDelta();
+      if (activeRequestId) {
+        void cancelTranslation(activeRequestId).catch(() => {});
+      }
       set({
-        localLlmBusy: false,
-        localLlmProgress: null,
-        localLlmError: err instanceof Error ? err.message : String(err),
+        historyIndex: index,
+        sourceText: item.sourceText,
+        translatedText: item.translatedText,
+        autoFlippedLabel: null,
+        activeRequestId: null,
+        activeRequestSourceText: null,
+        errorMessage: null,
+        isTranslating: false,
       });
-    } finally {
-      const st = get();
-      void setAutoHideSuspended(
-        st.activeView === "settings" ||
-          st.rapidOcrBusy ||
-          Boolean(st.updateProgress)
-      );
-    }
-  },
+    },
 
-  startHunyuan: async () => {
-    if (get().localLlmBusy) return;
-    set({ localLlmBusy: true, localLlmError: null });
-    try {
-      const st = await startLocalHunyuan();
-      set({ localLlmStatus: st, localLlmBusy: false });
-    } catch (err) {
+    clearHistory: () => {
+      persistHistory([]);
+      set({ history: [], historyIndex: 0 });
+    },
+
+    checkForUpdates: async (silent = false) => {
+      if (get().checkingUpdate) return;
       set({
-        localLlmBusy: false,
-        localLlmError: err instanceof Error ? err.message : String(err),
+        checkingUpdate: true,
+        updateError: silent ? get().updateError : null,
       });
-    }
-  },
+      try {
+        const info = await checkUpdate();
+        set({ updateInfo: info, checkingUpdate: false });
+      } catch (err) {
+        set({
+          checkingUpdate: false,
+          updateError: silent
+            ? null
+            : err instanceof Error
+              ? err.message
+              : String(err),
+        });
+      }
+    },
 
-  stopHunyuan: async () => {
-    if (get().localLlmBusy) return;
-    set({ localLlmBusy: true, localLlmError: null });
-    try {
-      const st = await stopLocalHunyuan();
-      set({ localLlmStatus: st, localLlmBusy: false });
-    } catch (err) {
+    installUpdate: async () => {
+      const info = get().updateInfo;
+      if (!info?.downloadUrl || !info.assetName || get().updateProgress) return;
       set({
-        localLlmBusy: false,
-        localLlmError: err instanceof Error ? err.message : String(err),
+        updateError: null,
+        updateProgress: {
+          downloaded: 0,
+          total: 0,
+          percent: 0,
+          status: "downloading",
+        },
       });
-    }
-  },
+      syncAutoHideSuspended();
+      try {
+        await downloadAndInstallUpdate(info.downloadUrl, info.assetName);
+      } catch (err) {
+        set({
+          updateProgress: null,
+          updateError: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        syncAutoHideSuspended();
+      }
+    },
 
-  deleteHunyuan: async () => {
-    if (get().localLlmBusy) return;
-    set({ localLlmBusy: true, localLlmError: null });
-    try {
-      const st = await deleteLocalHunyuanModel();
-      set({ localLlmStatus: st, localLlmBusy: false });
-    } catch (err) {
+    setUpdateProgress: (progress) => {
+      if (progress?.status === "error") {
+        set({ updateProgress: null });
+        syncAutoHideSuspended();
+        return;
+      }
+      set({ updateProgress: progress });
+    },
+
+    refreshLocalLlmStatus: async () => {
+      try {
+        const st = await getLocalLlmStatus();
+        set({ localLlmStatus: st });
+      } catch {
+        // ignore in browser preview
+      }
+    },
+
+    installHunyuan: async (mirror) => {
+      if (get().localLlmBusy) return;
       set({
-        localLlmBusy: false,
-        localLlmError: err instanceof Error ? err.message : String(err),
+        localLlmBusy: true,
+        localLlmError: null,
+        localLlmProgress: {
+          stage: "runtime",
+          downloaded: 0,
+          total: 0,
+          percent: 0,
+          message: "正在初始化下载...",
+        },
       });
-    }
-  },
+      syncAutoHideSuspended();
+      try {
+        const st = await installLocalHunyuan(mirror);
+        set({ localLlmStatus: st, localLlmProgress: null, localLlmBusy: false });
+        await get().setActiveProvider("hunyuan-local", false);
+      } catch (err) {
+        set({
+          localLlmBusy: false,
+          localLlmProgress: null,
+          localLlmError: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        syncAutoHideSuspended();
+      }
+    },
 
-  setLocalLlmProgress: (progress) => set({ localLlmProgress: progress }),
-  setLocalLlmStatus: (status) => set({ localLlmStatus: status }),
+    startHunyuan: async () => {
+      if (get().localLlmBusy) return;
+      set({ localLlmBusy: true, localLlmError: null });
+      syncAutoHideSuspended();
+      try {
+        const st = await startLocalHunyuan();
+        set({ localLlmStatus: st, localLlmBusy: false });
+      } catch (err) {
+        set({
+          localLlmBusy: false,
+          localLlmError: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        syncAutoHideSuspended();
+      }
+    },
 
-  refreshRapidOcrStatus: async () => {
-    try {
-      const st = await getRapidOcrStatus();
-      set({ rapidOcrStatus: st });
-    } catch {
-      // ignore in browser preview
-    }
-  },
+    stopHunyuan: async () => {
+      if (get().localLlmBusy) return;
+      set({ localLlmBusy: true, localLlmError: null });
+      syncAutoHideSuspended();
+      try {
+        const st = await stopLocalHunyuan();
+        set({ localLlmStatus: st, localLlmBusy: false });
+      } catch (err) {
+        set({
+          localLlmBusy: false,
+          localLlmError: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        syncAutoHideSuspended();
+      }
+    },
 
-  installRapidOcrEngine: async (mirror) => {
-    if (get().rapidOcrBusy) return;
-    set({
-      rapidOcrBusy: true,
-      rapidOcrError: null,
-      rapidOcrProgress: {
-        stage: "downloading",
-        downloaded: 0,
-        total: 0,
-        percent: 0,
-        message: "正在初始化 RapidOCR 下载...",
-      },
-    });
-    void setAutoHideSuspended(true);
-    try {
-      const st = await installRapidOcr(mirror);
-      set({ rapidOcrStatus: st, rapidOcrProgress: null, rapidOcrBusy: false });
-      await get().updateConfig({ ocrEngine: "rapid_ocr" });
-    } catch (err) {
+    deleteHunyuan: async () => {
+      if (get().localLlmBusy) return;
+      set({ localLlmBusy: true, localLlmError: null });
+      syncAutoHideSuspended();
+      try {
+        const st = await deleteLocalHunyuanModel();
+        set({ localLlmStatus: st, localLlmBusy: false });
+      } catch (err) {
+        set({
+          localLlmBusy: false,
+          localLlmError: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        syncAutoHideSuspended();
+      }
+    },
+
+    setLocalLlmProgress: (progress) => {
+      if (!get().localLlmBusy || progress?.stage === "done") {
+        set({ localLlmProgress: null });
+        return;
+      }
+      set({ localLlmProgress: progress });
+    },
+    setLocalLlmStatus: (status) => set({ localLlmStatus: status }),
+
+    refreshRapidOcrStatus: async () => {
+      try {
+        const st = await getRapidOcrStatus();
+        set({ rapidOcrStatus: st });
+      } catch {
+        // ignore in browser preview
+      }
+    },
+
+    installRapidOcrEngine: async (mirror) => {
+      if (get().rapidOcrBusy) return;
       set({
-        rapidOcrBusy: false,
-        rapidOcrProgress: null,
-        rapidOcrError: err instanceof Error ? err.message : String(err),
+        rapidOcrBusy: true,
+        rapidOcrError: null,
+        rapidOcrProgress: {
+          stage: "downloading",
+          downloaded: 0,
+          total: 0,
+          percent: 0,
+          message: "正在初始化 RapidOCR 下载...",
+        },
       });
-    } finally {
-      const st = get();
-      void setAutoHideSuspended(
-        st.activeView === "settings" ||
-          st.localLlmBusy ||
-          Boolean(st.updateProgress)
-      );
-    }
-  },
+      syncAutoHideSuspended();
+      try {
+        const st = await installRapidOcr(mirror);
+        set({ rapidOcrStatus: st, rapidOcrProgress: null, rapidOcrBusy: false });
+        await get().updateConfig({ ocrEngine: "rapid_ocr" });
+      } catch (err) {
+        set({
+          rapidOcrBusy: false,
+          rapidOcrProgress: null,
+          rapidOcrError: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        syncAutoHideSuspended();
+      }
+    },
 
-  stopRapidOcrEngine: async () => {
-    if (get().rapidOcrBusy) return;
-    set({ rapidOcrBusy: true, rapidOcrError: null });
-    try {
-      const st = await stopRapidOcr();
-      set({ rapidOcrStatus: st, rapidOcrBusy: false });
-    } catch (err) {
-      set({
-        rapidOcrBusy: false,
-        rapidOcrError: err instanceof Error ? err.message : String(err),
-      });
-    }
-  },
+    stopRapidOcrEngine: async () => {
+      if (get().rapidOcrBusy) return;
+      set({ rapidOcrBusy: true, rapidOcrError: null });
+      syncAutoHideSuspended();
+      try {
+        const st = await stopRapidOcr();
+        set({ rapidOcrStatus: st, rapidOcrBusy: false });
+      } catch (err) {
+        set({
+          rapidOcrBusy: false,
+          rapidOcrError: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        syncAutoHideSuspended();
+      }
+    },
 
-  deleteRapidOcrEngine: async () => {
-    if (get().rapidOcrBusy) return;
-    set({ rapidOcrBusy: true, rapidOcrError: null });
-    try {
-      const st = await deleteRapidOcr();
-      set({ rapidOcrStatus: st, rapidOcrBusy: false });
-    } catch (err) {
-      set({
-        rapidOcrBusy: false,
-        rapidOcrError: err instanceof Error ? err.message : String(err),
-      });
-    }
-  },
+    deleteRapidOcrEngine: async () => {
+      if (get().rapidOcrBusy) return;
+      set({ rapidOcrBusy: true, rapidOcrError: null });
+      syncAutoHideSuspended();
+      try {
+        const st = await deleteRapidOcr();
+        set({ rapidOcrStatus: st, rapidOcrBusy: false });
+      } catch (err) {
+        set({
+          rapidOcrBusy: false,
+          rapidOcrError: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        syncAutoHideSuspended();
+      }
+    },
 
-  setRapidOcrProgress: (progress) => set({ rapidOcrProgress: progress }),
-  setRapidOcrStatus: (status) => set({ rapidOcrStatus: status }),
-}));
+    setRapidOcrProgress: (progress) => {
+      if (!get().rapidOcrBusy || progress?.stage === "done") {
+        set({ rapidOcrProgress: null });
+        return;
+      }
+      set({ rapidOcrProgress: progress });
+    },
+    setRapidOcrStatus: (status) => set({ rapidOcrStatus: status }),
+  };
+});

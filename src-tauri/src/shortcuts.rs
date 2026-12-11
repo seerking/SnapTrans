@@ -18,32 +18,36 @@ pub fn reload_shortcuts(app: &AppHandle, shortcuts: &ShortcutConfig) -> Result<(
     let screenshot_key = shortcuts.screenshot.trim().to_string();
     let selection_key = shortcuts.selection.trim().to_string();
 
+    let mut errors = Vec::new();
+
     if !toggle_key.is_empty() {
-        gs.on_shortcut(toggle_key.as_str(), |app, _shortcut, event| {
+        if let Err(e) = gs.on_shortcut(toggle_key.as_str(), |app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 let handle = app.clone();
                 let _ = app.run_on_main_thread(move || {
                     commands::toggle_main_window(&handle);
                 });
             }
-        })
-        .map_err(|e| format!("注册呼出窗口快捷键「{toggle_key}」失败: {e}"))?;
+        }) {
+            errors.push(format!("呼出窗口快捷键「{toggle_key}」: {e}"));
+        }
     }
 
     if !screenshot_key.is_empty() {
-        gs.on_shortcut(screenshot_key.as_str(), |app, _shortcut, event| {
+        if let Err(e) = gs.on_shortcut(screenshot_key.as_str(), |app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = commands::open_screenshot_overlay(handle).await;
                 });
             }
-        })
-        .map_err(|e| format!("注册截图快捷键「{screenshot_key}」失败: {e}"))?;
+        }) {
+            errors.push(format!("截图快捷键「{screenshot_key}」: {e}"));
+        }
     }
 
     if !selection_key.is_empty() {
-        gs.on_shortcut(selection_key.as_str(), |app, _shortcut, event| {
+        if let Err(e) = gs.on_shortcut(selection_key.as_str(), |app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -56,9 +60,14 @@ pub fn reload_shortcuts(app: &AppHandle, shortcuts: &ShortcutConfig) -> Result<(
                     }
                 });
             }
-        })
-        .map_err(|e| format!("注册划词快捷键「{selection_key}」失败: {e}"))?;
+        }) {
+            errors.push(format!("划词快捷键「{selection_key}」: {e}"));
+        }
     }
 
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("部分快捷键注册失败（可能被其他程序占用）：{}", errors.join("；")))
+    }
 }

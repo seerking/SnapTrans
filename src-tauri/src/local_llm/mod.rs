@@ -220,7 +220,8 @@ fn emit_progress(app: &AppHandle, stage: &str, downloaded: u64, total: u64, mess
     );
 }
 
-/// Async streaming downloader with HTTP Range resume support and strict byte-length verification.
+/// Async streaming downloader with HTTP Range resume support, URL-change reset,
+/// HTML error-page rejection, and strict byte-length verification.
 async fn download_file_with_resume(
     app: &AppHandle,
     client: &Client,
@@ -230,6 +231,15 @@ async fn download_file_with_resume(
     label: &str,
 ) -> Result<(), String> {
     let part_path = dest_path.with_extension("part");
+    let url_meta_path = dest_path.with_extension("part.url");
+
+    // Reset partial file whenever URL/mirror changes to prevent concatenating mismatched bytes
+    let prev_url = fs::read_to_string(&url_meta_path).unwrap_or_default();
+    if prev_url.trim() != url {
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::write(&url_meta_path, url);
+    }
+
     let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
 
     let mut req = client.get(url);
@@ -255,6 +265,17 @@ async fn download_file_with_resume(
     let status = resp.status();
     if !status.is_success() && status.as_u16() != 206 {
         return Err(format!("下载 {label} 返回错误状态码: {status}"));
+    }
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if ct.to_ascii_lowercase().contains("text/html") {
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&url_meta_path);
+            return Err(format!("下载 {label} 返回了 HTML 错误页面，请切换下载源重试"));
+        }
     }
 
     let resuming = status.as_u16() == 206 && existing_len > 0;
@@ -331,10 +352,22 @@ async fn download_file_with_resume(
         let _ = fs::remove_file(dest_path);
     }
     fs::rename(&part_path, dest_path).map_err(|e| format!("保存 {label} 失败: {e}"))?;
+    let _ = fs::remove_file(&url_meta_path);
     Ok(())
 }
 
+fn is_valid_zip(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == [0x50, 0x4B, 0x03, 0x04]
+}
+
 fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    if !is_valid_zip(zip_path) {
+        return Err("下载的 llama.cpp 压缩包损坏（非有效 ZIP 文件）".into());
+    }
     let file = File::open(zip_path).map_err(|e| format!("打开压缩包失败: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("解析 llama.cpp 压缩包失败: {e}"))?;
@@ -415,6 +448,29 @@ impl Drop for DownloadFlagGuard<'_> {
     }
 }
 
+/// Ensures an aborted cold-start future never leaves an unready `llama-server` running.
+struct ColdStartGuard<'a> {
+    mgr: &'a LocalLlmManager,
+    committed: bool,
+}
+impl Drop for ColdStartGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let taken = self.mgr.process.lock().ok().and_then(|mut g| {
+                if g.as_ref().map(|s| !s.ready).unwrap_or(false) {
+                    g.take()
+                } else {
+                    None
+                }
+            });
+            if let Some(mut srv) = taken {
+                let _ = srv.child.kill();
+                let _ = srv.child.wait();
+            }
+        }
+    }
+}
+
 impl LocalLlmManager {
     pub fn touch_used(&self) {
         self.last_used_ms.store(now_ms(), Ordering::SeqCst);
@@ -443,8 +499,10 @@ impl LocalLlmManager {
         if let Some(srv) = guard.as_mut() {
             match srv.child.try_wait() {
                 Ok(None) => {
-                    server_running = true;
-                    server_port = Some(srv.port);
+                    server_running = srv.ready;
+                    if srv.ready {
+                        server_port = Some(srv.port);
+                    }
                 }
                 _ => {
                     *guard = None;
@@ -480,9 +538,21 @@ impl LocalLlmManager {
         if last == 0 || now_ms().saturating_sub(last) < IDLE_SHUTDOWN_MS {
             return;
         }
-        let is_running = self.process.lock().map(|g| g.is_some()).unwrap_or(false);
-        if is_running {
-            self.stop();
+        // Re-check in_flight & last_used_ms under lock to prevent TOCTOU killing a brand-new request
+        let taken = self.process.lock().ok().and_then(|mut g| {
+            let cur_last = self.last_used_ms.load(Ordering::SeqCst);
+            if self.in_flight.load(Ordering::SeqCst) > 0
+                || cur_last == 0
+                || now_ms().saturating_sub(cur_last) < IDLE_SHUTDOWN_MS
+            {
+                None
+            } else {
+                g.take()
+            }
+        });
+        if let Some(mut srv) = taken {
+            let _ = srv.child.kill();
+            let _ = srv.child.wait();
             if let Ok(st) = self.status(app) {
                 let _ = app.emit("local_llm:status", st);
             }
@@ -523,8 +593,11 @@ impl LocalLlmManager {
                 )
                 .await
                 .is_ok()
+                    && is_valid_zip(&zip_path)
                 {
                     downloaded_ok = true;
+                } else {
+                    let _ = fs::remove_file(&zip_path);
                 }
             }
             if !downloaded_ok {
@@ -577,14 +650,19 @@ impl LocalLlmManager {
     }
 
     pub fn delete_model(&self, app: &AppHandle) -> Result<LocalLlmStatus, String> {
+        if self.download_in_progress.load(Ordering::SeqCst) {
+            return Err("离线模型正在下载中，请等待完成后再删除".into());
+        }
         self.stop();
         let model_path = model_file_path(app)?;
         if model_path.exists() {
             fs::remove_file(&model_path).map_err(|e| format!("删除模型文件失败: {e}"))?;
         }
-        let part_path = model_path.with_extension("part");
-        if part_path.exists() {
-            let _ = fs::remove_file(part_path);
+        for ext in ["part", "part.url"] {
+            let p = model_path.with_extension(ext);
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
         }
         let st = self.status(app)?;
         let _ = app.emit("local_llm:status", st.clone());
@@ -592,8 +670,14 @@ impl LocalLlmManager {
     }
 
     /// Single-flight startup: serializes cold starts, caps CPU threads + BELOW_NORMAL priority,
-    /// attaches Windows Job Object, and registers the child immediately so `stop()` / exit can cancel cold starts.
+    /// attaches Windows Job Object, and cleans up automatically if aborted mid-startup.
     pub async fn ensure_running(&self, app: &AppHandle) -> Result<u16, String> {
+        if let Some(st) = app.try_state::<crate::commands::AppState>() {
+            if st.updating.load(Ordering::SeqCst) {
+                return Err("应用正在安装更新，暂不启动本地模型".into());
+            }
+        }
+
         // Fast path if already running and ready
         {
             let mut guard = self
@@ -614,8 +698,8 @@ impl LocalLlmManager {
         // Single-flight lock prevents duplicate concurrent spawns
         let _start_guard = self.start_mutex.lock().await;
 
-        // Double-check after acquiring start_mutex
-        {
+        // Double-check after acquiring start_mutex; reap any leftover unready child
+        let leftover = {
             let mut guard = self
                 .process
                 .lock()
@@ -625,10 +709,14 @@ impl LocalLlmManager {
                     self.touch_used();
                     return Ok(srv.port);
                 }
-                if !matches!(srv.child.try_wait(), Ok(None)) {
-                    *guard = None;
-                }
+                guard.take()
+            } else {
+                None
             }
+        };
+        if let Some(mut stale) = leftover {
+            let _ = stale.child.kill();
+            let _ = stale.child.wait();
         }
 
         let exe = server_exe_path(app)?;
@@ -661,14 +749,14 @@ impl LocalLlmManager {
             "-tb",
             &threads,
             "-c",
-            "2048",
+            "4096",
             "-np",
             "1",
             "--no-webui",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
         #[cfg(target_os = "windows")]
         {
@@ -678,14 +766,43 @@ impl LocalLlmManager {
             cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动本地 llama-server 失败: {e}"))?;
+
+        // Drain stderr in a bounded 4 KiB buffer so pipe never blocks and crashes produce diagnostics
+        let stderr_tail = std::sync::Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail_ref = std::sync::Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stderr.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            if let Ok(mut guard) = tail_ref.lock() {
+                                guard.push_str(&text);
+                                if guard.len() > 4096 {
+                                    let keep_from = guard.len() - 4096;
+                                    let safe_idx = guard
+                                        .char_indices()
+                                        .find(|(idx, _)| *idx >= keep_from)
+                                        .map(|(idx, _)| idx)
+                                        .unwrap_or(0);
+                                    guard.drain(..safe_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         #[cfg(target_os = "windows")]
         let job = attach_kill_on_close_job(&child);
 
-        // Register immediately so `stop()` or app exit can terminate a cold-starting server
+        // Register immediately so `stop()`, app exit, or future abort cleans up the cold-starting server
         {
             let mut guard = self
                 .process
@@ -699,6 +816,10 @@ impl LocalLlmManager {
                 _job: job,
             });
         }
+        let mut cold_guard = ColdStartGuard {
+            mgr: self,
+            committed: false,
+        };
 
         // Poll /health with no_proxy client and fail-fast if child exits or stop() was called
         let health_url = format!("http://127.0.0.1:{port}/health");
@@ -714,8 +835,18 @@ impl LocalLlmManager {
                 };
                 if let Ok(Some(exit_status)) = srv.child.try_wait() {
                     *guard = None;
+                    let diag = stderr_tail
+                        .lock()
+                        .ok()
+                        .map(|s| s.trim().chars().take(240).collect::<String>())
+                        .unwrap_or_default();
+                    let extra = if diag.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；日志: {diag}")
+                    };
                     return Err(format!(
-                        "本地混元推理进程异常退出 ({exit_status})，请检查内存是否充足或模型是否完整"
+                        "本地混元推理进程异常退出 ({exit_status})，请检查内存是否充足或模型是否完整{extra}"
                     ));
                 }
             }
@@ -746,6 +877,7 @@ impl LocalLlmManager {
                 .map_err(|e| format!("更新本地推理进程状态失败: {e}"))?;
             if let Some(srv) = guard.as_mut() {
                 srv.ready = true;
+                cold_guard.committed = true;
             } else {
                 return Err("本地混元推理服务已停止".into());
             }

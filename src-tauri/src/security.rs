@@ -23,8 +23,15 @@ fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // Volatile write prevents the compiler from eliding the wipe
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
+
 #[cfg(target_os = "windows")]
-pub fn encrypt_secret(plain: &str) -> String {
+pub fn encrypt_secret(plain: &str) -> Result<String, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
@@ -32,7 +39,7 @@ pub fn encrypt_secret(plain: &str) -> String {
     };
 
     if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) {
-        return plain.to_string();
+        return Ok(plain.to_string());
     }
 
     let mut input = plain.as_bytes().to_vec();
@@ -54,9 +61,10 @@ pub fn encrypt_secret(plain: &str) -> String {
         )
         .is_ok()
     };
+    zeroize_bytes(&mut input);
 
     if !ok || out_blob.pbData.is_null() {
-        return plain.to_string();
+        return Err("Windows DPAPI 加密 API Key 失败，已中止明文落盘".into());
     }
 
     let cipher = unsafe {
@@ -66,27 +74,27 @@ pub fn encrypt_secret(plain: &str) -> String {
         hex
     };
 
-    format!("{DPAPI_PREFIX}{cipher}")
+    Ok(format!("{DPAPI_PREFIX}{cipher}"))
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn encrypt_secret(plain: &str) -> String {
-    let _ = bytes_to_hex(&[]);
-    plain.to_string()
+pub fn encrypt_secret(plain: &str) -> Result<String, String> {
+    let _ = (bytes_to_hex(&[]), zeroize_bytes(&mut []));
+    Ok(plain.to_string())
 }
 
 #[cfg(target_os = "windows")]
-pub fn decrypt_secret(stored: &str) -> String {
+pub fn decrypt_secret(stored: &str) -> Result<String, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
     let Some(hex) = stored.strip_prefix(DPAPI_PREFIX) else {
-        return stored.to_string();
+        return Ok(stored.to_string());
     };
     let Some(mut cipher) = hex_to_bytes(hex) else {
-        return String::new();
+        return Err("DPAPI 密文格式损坏".into());
     };
 
     let in_blob = CRYPT_INTEGER_BLOB {
@@ -109,21 +117,22 @@ pub fn decrypt_secret(stored: &str) -> String {
     };
 
     if !ok || out_blob.pbData.is_null() {
-        return String::new();
+        return Err("Windows DPAPI 解密 API Key 失败（可能已更换设备或用户凭据）".into());
     }
 
     unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
         let plain = String::from_utf8_lossy(slice).to_string();
+        zeroize_bytes(slice);
         let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
-        plain
+        Ok(plain)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn decrypt_secret(stored: &str) -> String {
+pub fn decrypt_secret(stored: &str) -> Result<String, String> {
     let _ = hex_to_bytes("");
-    stored.strip_prefix(DPAPI_PREFIX).unwrap_or(stored).to_string()
+    Ok(stored.strip_prefix(DPAPI_PREFIX).unwrap_or(stored).to_string())
 }
 
 #[cfg(target_os = "windows")]

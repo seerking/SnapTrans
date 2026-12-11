@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
 use crate::security;
@@ -8,6 +11,11 @@ use crate::security;
 fn default_true() -> bool {
     true
 }
+
+static CONFIG_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Preserves raw `dpapi:...` ciphertexts that failed to decrypt so saving unrelated settings
+/// never permanently wipes the user's stored credentials on disk.
+static UNDECRYPTABLE_KEYS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +90,10 @@ pub struct AppConfig {
     pub selection_mode: SelectionMode,
     #[serde(default)]
     pub ocr_engine: OcrEngineKind,
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
+    #[serde(default)]
+    pub auto_unwrap_lines: bool,
     pub clipboard_watch: bool,
     pub auto_hide_on_blur: bool,
     pub launch_at_startup: bool,
@@ -111,6 +123,8 @@ impl Default for AppConfig {
             mouse_selection_translate: true,
             selection_mode: SelectionMode::Badge,
             ocr_engine: OcrEngineKind::RapidOcr,
+            excluded_apps: Vec::new(),
+            auto_unwrap_lines: false,
             clipboard_watch: false,
             auto_hide_on_blur: true,
             launch_at_startup: false,
@@ -189,10 +203,20 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
         }
     };
 
-    // Decrypt DPAPI-protected API keys in memory
-    for p in &mut cfg.providers {
-        if !p.api_key.is_empty() {
-            p.api_key = security::decrypt_secret(&p.api_key);
+    // Decrypt DPAPI-protected API keys in memory; preserve raw ciphertext if decryption fails
+    let undecryptable = UNDECRYPTABLE_KEYS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut map) = undecryptable.lock() {
+        map.clear();
+        for p in &mut cfg.providers {
+            if !p.api_key.is_empty() {
+                match security::decrypt_secret(&p.api_key) {
+                    Ok(plain) => p.api_key = plain,
+                    Err(_) => {
+                        map.insert(p.id.clone(), p.api_key.clone());
+                        p.api_key.clear();
+                    }
+                }
+            }
         }
     }
 
@@ -204,19 +228,50 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
 }
 
 pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
+    let _write_guard = CONFIG_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|e| format!("配置写锁异常: {e}"))?;
+
     let path = config_file_path(app)?;
 
-    // Encrypt API keys via Windows DPAPI before writing to disk
+    // Encrypt API keys via Windows DPAPI before writing to disk; fail fast instead of writing plaintext
     let mut persisted = config.clone();
-    for p in &mut persisted.providers {
-        if !p.api_key.is_empty() {
-            p.api_key = security::encrypt_secret(&p.api_key);
+    let undecryptable = UNDECRYPTABLE_KEYS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut map) = undecryptable.lock() {
+        for p in &mut persisted.providers {
+            if p.api_key.is_empty() {
+                if let Some(preserved) = map.get(&p.id) {
+                    p.api_key = preserved.clone();
+                }
+            } else {
+                p.api_key = security::encrypt_secret(&p.api_key)?;
+                map.remove(&p.id);
+            }
+        }
+    } else {
+        for p in &mut persisted.providers {
+            if !p.api_key.is_empty() {
+                p.api_key = security::encrypt_secret(&p.api_key)?;
+            }
         }
     }
 
     let raw = serde_json::to_string_pretty(&persisted)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, raw).map_err(|e| format!("Failed to write temp config: {e}"))?;
-    fs::rename(&tmp_path, &path).map_err(|e| format!("Failed to commit config: {e}"))
+
+    let pid = std::process::id();
+    let tmp_path = path.with_extension(format!("json.{pid}.tmp"));
+    {
+        let mut file =
+            File::create(&tmp_path).map_err(|e| format!("Failed to create temp config: {e}"))?;
+        file.write_all(raw.as_bytes())
+            .map_err(|e| format!("Failed to write temp config: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to flush temp config: {e}"))?;
+    }
+    fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed to commit config: {e}")
+    })
 }

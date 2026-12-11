@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   ArrowLeftRight,
   Camera,
@@ -10,8 +11,10 @@ import {
   Cpu,
   Eraser,
   History,
+  Loader2,
   Pin,
   PinOff,
+  RotateCcw,
   Search,
   Settings,
   Sparkles,
@@ -30,11 +33,13 @@ import {
   startScreenshotCapture,
   writeClipboardText,
 } from "../services/tauri";
+import { isLocalProviderUrl, unwrapOcrLines } from "../utils/format";
 
 function guessSpeechLang(text: string, hint?: string | null): string {
-  if (/[\u4e00-\u9fff]/.test(text)) return "zh-CN";
+  // Check Japanese kana and Korean Hangul BEFORE Han characters so Kanji-heavy Japanese uses ja-JP
   if (/[\u3040-\u30ff]/.test(text)) return "ja-JP";
   if (/[\uac00-\ud7af]/.test(text)) return "ko-KR";
+  if (/[\u4e00-\u9fff]/.test(text)) return "zh-CN";
   if (hint && hint !== "auto") {
     if (hint === "en") return "en-US";
     if (hint === "ja") return "ja-JP";
@@ -42,6 +47,9 @@ function guessSpeechLang(text: string, hint?: string | null): string {
     if (hint === "fr") return "fr-FR";
     if (hint === "de") return "de-DE";
     if (hint === "es") return "es-ES";
+    if (hint === "ru") return "ru-RU";
+    if (hint === "pt") return "pt-BR";
+    if (hint === "it") return "it-IT";
     return hint;
   }
   return "en-US";
@@ -59,10 +67,12 @@ export function TranslatorCard() {
     errorMessage,
     history,
     historyIndex,
+    historyOpen,
     updateInfo,
     localLlmStatus,
     togglePinned,
     setActiveView,
+    setHistoryOpen,
     setSourceText,
     setSourceLang,
     setTargetLang,
@@ -75,20 +85,93 @@ export function TranslatorCard() {
     navigateHistory,
     selectHistoryItem,
     clearHistory,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      config: s.config,
+      pinned: s.pinned,
+      sourceText: s.sourceText,
+      translatedText: s.translatedText,
+      effectiveTargetLang: s.effectiveTargetLang,
+      autoFlippedLabel: s.autoFlippedLabel,
+      isTranslating: s.isTranslating,
+      errorMessage: s.errorMessage,
+      history: s.history,
+      historyIndex: s.historyIndex,
+      historyOpen: s.historyOpen,
+      updateInfo: s.updateInfo,
+      localLlmStatus: s.localLlmStatus,
+      togglePinned: s.togglePinned,
+      setActiveView: s.setActiveView,
+      setHistoryOpen: s.setHistoryOpen,
+      setSourceText: s.setSourceText,
+      setSourceLang: s.setSourceLang,
+      setTargetLang: s.setTargetLang,
+      swapLanguages: s.swapLanguages,
+      setActiveProvider: s.setActiveProvider,
+      translate: s.translate,
+      stopTranslation: s.stopTranslation,
+      setErrorMessage: s.setErrorMessage,
+      clear: s.clear,
+      navigateHistory: s.navigateHistory,
+      selectHistoryItem: s.selectHistoryItem,
+      clearHistory: s.clearHistory,
+    }))
+  );
 
   const [copiedTarget, setCopiedTarget] = useState(false);
   const [copiedSource, setCopiedSource] = useState(false);
   const [speakingSide, setSpeakingSide] = useState<"source" | "target" | null>(
     null
   );
-  const [historyOpen, setHistoryOpen] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
 
+  const activeUtterRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const copiedTargetTimerRef = useRef<number | null>(null);
+  const copiedSourceTimerRef = useRef<number | null>(null);
+
+  const stopSpeech = () => {
+    activeUtterRef.current = null;
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingSide(null);
+  };
+
   useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) stopSpeech();
+    };
+    const onKeyDownGlobal = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "KeyC") {
+        const translated = useAppStore.getState().translatedText;
+        if (translated) {
+          e.preventDefault();
+          void writeClipboardText(translated)
+            .then(() => {
+              setCopiedTarget(true);
+              if (copiedTargetTimerRef.current) {
+                window.clearTimeout(copiedTargetTimerRef.current);
+              }
+              copiedTargetTimerRef.current = window.setTimeout(
+                () => setCopiedTarget(false),
+                1500
+              );
+            })
+            .catch(() => {});
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("keydown", onKeyDownGlobal);
     return () => {
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("keydown", onKeyDownGlobal);
+      stopSpeech();
+      if (copiedTargetTimerRef.current) {
+        window.clearTimeout(copiedTargetTimerRef.current);
+      }
+      if (copiedSourceTimerRef.current) {
+        window.clearTimeout(copiedSourceTimerRef.current);
       }
     };
   }, []);
@@ -114,54 +197,89 @@ export function TranslatorCard() {
     localLlmStatus !== null &&
     !(localLlmStatus.runtimeInstalled && localLlmStatus.modelInstalled);
   const needsApiKey =
-    activeProvider &&
-    activeProvider.kind !== "local_hunyuan" &&
-    !activeProvider.apiKey.trim();
+    Boolean(activeProvider) &&
+    activeProvider?.kind !== "local_hunyuan" &&
+    !activeProvider?.apiKey.trim() &&
+    !isLocalProviderUrl(activeProvider?.baseUrl ?? "");
 
-  const handleSpeak = (side: "source" | "target", text: string, langHint?: string | null) => {
+  const handleSpeak = (
+    side: "source" | "target",
+    text: string,
+    langHint?: string | null
+  ) => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     if (speakingSide === side) {
-      window.speechSynthesis.cancel();
-      setSpeakingSide(null);
+      stopSpeech();
       return;
     }
     const trimmed = text.trim();
     if (!trimmed) return;
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(trimmed);
+    activeUtterRef.current = utter;
     utter.lang = guessSpeechLang(trimmed, langHint);
-    utter.onend = () => setSpeakingSide(null);
-    utter.onerror = () => setSpeakingSide(null);
+    utter.onend = () => {
+      if (activeUtterRef.current === utter) {
+        activeUtterRef.current = null;
+        setSpeakingSide(null);
+      }
+    };
+    utter.onerror = () => {
+      if (activeUtterRef.current === utter) {
+        activeUtterRef.current = null;
+        setSpeakingSide(null);
+      }
+    };
     setSpeakingSide(side);
     window.speechSynthesis.speak(utter);
   };
 
   const handleCopyTarget = async () => {
     if (!translatedText) return;
-    await writeClipboardText(translatedText);
-    setCopiedTarget(true);
-    window.setTimeout(() => setCopiedTarget(false), 1500);
+    try {
+      await writeClipboardText(translatedText);
+      setCopiedTarget(true);
+      if (copiedTargetTimerRef.current) {
+        window.clearTimeout(copiedTargetTimerRef.current);
+      }
+      copiedTargetTimerRef.current = window.setTimeout(
+        () => setCopiedTarget(false),
+        1500
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handlePasteBack = async () => {
     if (!translatedText) return;
-    await pasteTextToActiveWindow(translatedText);
+    try {
+      await pasteTextToActiveWindow(translatedText);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleCopySource = async () => {
     if (!sourceText) return;
-    await writeClipboardText(sourceText);
-    setCopiedSource(true);
-    window.setTimeout(() => setCopiedSource(false), 1500);
+    try {
+      await writeClipboardText(sourceText);
+      setCopiedSource(true);
+      if (copiedSourceTimerRef.current) {
+        window.clearTimeout(copiedSourceTimerRef.current);
+      }
+      copiedSourceTimerRef.current = window.setTimeout(
+        () => setCopiedSource(false),
+        1500
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleMergeLines = () => {
     if (!sourceText.trim()) return;
-    const merged = sourceText
-      .replace(/-\r?\n/g, "")
-      .replace(/\r?\n+/g, " ")
-      .replace(/\s{2,}/g, " ")
-      .trim();
+    const merged = unwrapOcrLines(sourceText);
     setSourceText(merged);
     void translate(merged);
   };
@@ -173,6 +291,12 @@ export function TranslatorCard() {
     }
   };
 
+  const safeRun = (promise: Promise<unknown>) => {
+    void promise.catch((err) => {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    });
+  };
+
   return (
     <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-2xl dark:border-slate-700/80 dark:bg-slate-900">
       {/* Draggable Title Bar */}
@@ -180,7 +304,7 @@ export function TranslatorCard() {
         data-tauri-drag-region
         className="flex items-center justify-between border-b border-slate-200/70 px-3.5 py-2.5 select-none dark:border-slate-800"
       >
-        <div className="flex items-center gap-2 pointer-events-none">
+        <div className="pointer-events-none flex items-center gap-2">
           <img
             src="/icon.png"
             alt="SnapTrans"
@@ -198,6 +322,7 @@ export function TranslatorCard() {
                 type="button"
                 disabled={historyIndex <= 0}
                 onClick={() => navigateHistory(-1)}
+                aria-label="上一条历史"
                 title="上一条历史"
                 className="p-1 text-slate-500 transition hover:text-slate-800 disabled:opacity-30 dark:text-slate-400 dark:hover:text-slate-100"
               >
@@ -207,6 +332,7 @@ export function TranslatorCard() {
                 type="button"
                 disabled={historyIndex >= history.length - 1}
                 onClick={() => navigateHistory(1)}
+                aria-label="下一条历史"
                 title="下一条历史"
                 className="p-1 text-slate-500 transition hover:text-slate-800 disabled:opacity-30 dark:text-slate-400 dark:hover:text-slate-100"
               >
@@ -214,7 +340,8 @@ export function TranslatorCard() {
               </button>
               <button
                 type="button"
-                onClick={() => setHistoryOpen((v) => !v)}
+                onClick={() => setHistoryOpen(!historyOpen)}
+                aria-label="搜索历史记录"
                 title={`搜索历史记录 (${history.length})`}
                 className={`p-1 transition ${
                   historyOpen
@@ -229,7 +356,8 @@ export function TranslatorCard() {
 
           <button
             type="button"
-            onClick={() => void startScreenshotCapture()}
+            onClick={() => safeRun(startScreenshotCapture())}
+            aria-label="截图 OCR 翻译"
             title={`截图 OCR 翻译 (${config.shortcuts.screenshot || "未绑定"})`}
             className="rounded-lg p-1.5 text-slate-500 transition hover:bg-sky-50 hover:text-sky-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-400"
           >
@@ -238,7 +366,8 @@ export function TranslatorCard() {
 
           <button
             type="button"
-            onClick={() => void togglePinned()}
+            onClick={() => safeRun(togglePinned())}
+            aria-label={pinned ? "取消置顶" : "置顶窗口"}
             title={pinned ? "取消置顶" : "置顶窗口（锁定位置）"}
             className={`rounded-lg p-1.5 transition ${
               pinned
@@ -252,6 +381,7 @@ export function TranslatorCard() {
           <button
             type="button"
             onClick={() => setActiveView("settings")}
+            aria-label="打开设置"
             title={
               updateInfo?.hasUpdate
                 ? `发现新版本 v${updateInfo.latestVersion}，点击查看`
@@ -268,6 +398,7 @@ export function TranslatorCard() {
           <button
             type="button"
             onClick={() => void hideCurrentWindow()}
+            aria-label="隐藏窗口"
             title="隐藏窗口 (Esc)"
             className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-500 dark:hover:bg-rose-500/15 dark:hover:text-rose-400"
           >
@@ -281,7 +412,7 @@ export function TranslatorCard() {
         <div className="flex items-center gap-1">
           <select
             value={config.sourceLang}
-            onChange={(e) => void setSourceLang(e.target.value)}
+            onChange={(e) => safeRun(setSourceLang(e.target.value))}
             className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
           >
             {LANGUAGES.map((lang) => (
@@ -293,7 +424,8 @@ export function TranslatorCard() {
 
           <button
             type="button"
-            onClick={() => void swapLanguages()}
+            onClick={() => safeRun(swapLanguages())}
+            aria-label="互换源语言与目标语言"
             title="互换源语言与目标语言"
             className="rounded-md p-1 text-slate-400 transition hover:bg-slate-200/70 hover:text-sky-600 dark:hover:bg-slate-800 dark:hover:text-sky-400"
           >
@@ -302,7 +434,7 @@ export function TranslatorCard() {
 
           <select
             value={config.targetLang}
-            onChange={(e) => void setTargetLang(e.target.value)}
+            onChange={(e) => safeRun(setTargetLang(e.target.value))}
             className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
           >
             {LANGUAGES.filter((l) => l.code !== "auto").map((lang) => (
@@ -315,7 +447,7 @@ export function TranslatorCard() {
 
         <select
           value={config.activeProviderId}
-          onChange={(e) => void setActiveProvider(e.target.value)}
+          onChange={(e) => safeRun(setActiveProvider(e.target.value))}
           className="max-w-[170px] truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
         >
           {config.providers
@@ -388,17 +520,17 @@ export function TranslatorCard() {
         </div>
       )}
 
-      {/* Main Content */}
-      <main className="flex flex-1 flex-col gap-2.5 overflow-y-auto p-3.5">
+      {/* Main Content (fixed source area + independent scrollable result area so toolbar stays sticky) */}
+      <main className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden p-3.5">
         {/* Source Text Area */}
-        <section className="flex flex-col rounded-xl border border-slate-200/80 bg-slate-50/60 p-2.5 focus-within:border-sky-400/80 focus-within:bg-white dark:border-slate-800 dark:bg-slate-800/40 dark:focus-within:bg-slate-800/80">
+        <section className="flex shrink-0 flex-col rounded-xl border border-slate-200/80 bg-slate-50/60 p-2.5 focus-within:border-sky-400/80 focus-within:bg-white dark:border-slate-800 dark:bg-slate-800/40 dark:focus-within:bg-slate-800/80">
           <textarea
             value={sourceText}
             onChange={(e) => setSourceText(e.target.value)}
             onKeyDown={handleKeyDown}
             rows={4}
             placeholder={`输入或粘贴文本，或按 ${config.shortcuts.screenshot || "快捷键"} 截图 OCR / 划词翻译...`}
-            className="w-full resize-none bg-transparent text-sm leading-relaxed text-slate-800 placeholder:text-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-500"
+            className="max-h-36 w-full resize-none bg-transparent text-sm leading-relaxed text-slate-800 placeholder:text-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-500"
           />
           <div className="mt-1.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1">
@@ -406,7 +538,9 @@ export function TranslatorCard() {
                 <>
                   <button
                     type="button"
-                    onClick={() => handleSpeak("source", sourceText, config.sourceLang)}
+                    onClick={() =>
+                      handleSpeak("source", sourceText, config.sourceLang)
+                    }
                     title={speakingSide === "source" ? "停止朗读" : "朗读原文"}
                     className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition ${
                       speakingSide === "source"
@@ -489,8 +623,8 @@ export function TranslatorCard() {
         </section>
 
         {/* Translated Result Area */}
-        <section className="flex flex-1 flex-col rounded-xl border border-sky-200/70 bg-gradient-to-b from-sky-50/50 to-white p-3 dark:border-sky-900/60 dark:from-sky-950/30 dark:to-slate-900/40">
-          <div className="mb-1.5 flex items-center justify-between gap-2">
+        <section className="flex min-h-0 flex-1 flex-col rounded-xl border border-sky-200/70 bg-gradient-to-b from-sky-50/50 to-white p-3 dark:border-sky-900/60 dark:from-sky-950/30 dark:to-slate-900/40">
+          <div className="mb-1.5 flex shrink-0 items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold text-sky-700 dark:text-sky-400">
                 译文
@@ -513,6 +647,7 @@ export function TranslatorCard() {
                     effectiveTargetLang ?? config.targetLang
                   )
                 }
+                aria-label={speakingSide === "target" ? "停止朗读" : "朗读译文"}
                 title={speakingSide === "target" ? "停止朗读" : "朗读译文"}
                 className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs transition disabled:opacity-40 ${
                   speakingSide === "target"
@@ -542,6 +677,7 @@ export function TranslatorCard() {
                 type="button"
                 disabled={!translatedText}
                 onClick={() => void handleCopyTarget()}
+                title="复制译文 (Ctrl+Shift+C)"
                 className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-500 transition hover:bg-sky-100/70 hover:text-sky-700 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-300"
               >
                 {copiedTarget ? (
@@ -559,46 +695,90 @@ export function TranslatorCard() {
             </div>
           </div>
 
-          {errorMessage ? (
-            <div className="flex items-start justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
-              <span className="flex-1 break-words">{errorMessage}</span>
-              <button
-                type="button"
-                onClick={() => setErrorMessage(null)}
-                title="关闭提示"
-                className="shrink-0 rounded p-0.5 text-rose-400 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-900/50"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ) : translatedText ? (
-            <div className="flex-1 whitespace-pre-wrap text-sm leading-relaxed text-slate-800 dark:text-slate-100">
-              {translatedText}
-              {isTranslating && (
-                <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-xs bg-sky-500 align-middle" />
-              )}
-            </div>
-          ) : needsHunyuanInstall || needsApiKey ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 text-center">
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {needsHunyuanInstall
-                  ? "当前已选「混元离线翻译」，首次使用需下载 1.1 GB 离线模型"
-                  : `当前引擎「${activeProvider?.name}」尚未配置 API Key`}
-              </p>
-              <button
-                type="button"
-                onClick={() => setActiveView("settings")}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-teal-500 to-sky-500 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:opacity-95"
-              >
-                <Cpu className="h-3.5 w-3.5" />
-                {needsHunyuanInstall ? "前往一键下载离线模型" : "前往配置 API Key"}
-              </button>
-            </div>
-          ) : (
-            <div className="flex flex-1 items-center justify-center text-xs text-slate-400 dark:text-slate-500">
-              译文将在此处流式显示
-            </div>
-          )}
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            {errorMessage ? (
+              <div className="space-y-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                <div className="flex items-start justify-between gap-2">
+                  <span className="flex-1 break-words">{errorMessage}</span>
+                  <button
+                    type="button"
+                    onClick={() => setErrorMessage(null)}
+                    title="关闭提示"
+                    className="shrink-0 rounded p-0.5 text-rose-400 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-900/50"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {sourceText.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => void translate()}
+                      className="inline-flex items-center gap-1 rounded-md bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-500/25 dark:text-rose-200"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      重试
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveView(
+                        "settings",
+                        needsHunyuanInstall ? "offline" : "providers"
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-md bg-white/80 px-2 py-0.5 text-[11px] font-medium text-slate-700 transition hover:bg-white dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    <Settings className="h-3 w-3" />
+                    前往配置
+                  </button>
+                </div>
+              </div>
+            ) : translatedText ? (
+              <div className="flex-1 whitespace-pre-wrap text-sm leading-relaxed text-slate-800 dark:text-slate-100">
+                {translatedText}
+                {isTranslating && (
+                  <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-xs bg-sky-500 align-middle" />
+                )}
+              </div>
+            ) : isTranslating ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-xs text-sky-600 dark:text-sky-400">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>
+                  {activeProvider?.kind === "local_hunyuan" &&
+                  !localLlmStatus?.serverRunning
+                    ? "正在冷启动混元本地模型，首次加载约 3~8 秒..."
+                    : "正在翻译中..."}
+                </span>
+              </div>
+            ) : needsHunyuanInstall || needsApiKey ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2.5 text-center">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {needsHunyuanInstall
+                    ? "当前已选「混元离线翻译」，首次使用需下载 1.1 GB 离线模型"
+                    : `当前引擎「${activeProvider?.name}」尚未配置 API Key`}
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActiveView(
+                      "settings",
+                      needsHunyuanInstall ? "offline" : "providers"
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-teal-500 to-sky-500 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:opacity-95"
+                >
+                  <Cpu className="h-3.5 w-3.5" />
+                  {needsHunyuanInstall ? "前往一键下载离线模型" : "前往配置 API Key"}
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center text-xs text-slate-400 dark:text-slate-500">
+                译文将在此处流式显示
+              </div>
+            )}
+          </div>
         </section>
       </main>
     </div>

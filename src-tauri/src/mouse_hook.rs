@@ -18,15 +18,16 @@ pub fn set_trigger_visible_flag(visible: bool) {
 mod win_hook {
     use super::TRIGGER_VISIBLE;
     use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-    use std::sync::OnceLock;
+    use std::sync::{mpsc as std_mpsc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use tauri::{AppHandle, Manager};
     use tokio::sync::mpsc;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT,
+        CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT,
+        PM_NOREMOVE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT,
     };
 
     use crate::capture;
@@ -39,7 +40,7 @@ mod win_hook {
     }
 
     static SENDER: OnceLock<mpsc::Sender<MouseAction>> = OnceLock::new();
-    static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static HOOK_CTRL: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
     static DOWN_X: AtomicI32 = AtomicI32::new(0);
     static DOWN_Y: AtomicI32 = AtomicI32::new(0);
     static DOWN_TIME: AtomicU32 = AtomicU32::new(0);
@@ -67,8 +68,8 @@ mod win_hook {
                         }
                     }
                 } else {
-                    let dx = (x - DOWN_X.load(Ordering::Relaxed)).abs();
-                    let dy = (y - DOWN_Y.load(Ordering::Relaxed)).abs();
+                    let dx = x.saturating_sub(DOWN_X.load(Ordering::Relaxed)).unsigned_abs();
+                    let dy = y.saturating_sub(DOWN_Y.load(Ordering::Relaxed)).unsigned_abs();
                     let hold_ms = t.wrapping_sub(DOWN_TIME.load(Ordering::Relaxed));
 
                     let is_drag_select = (dx >= 14 || dy >= 14) && (80..=6000).contains(&hold_ms);
@@ -77,8 +78,8 @@ mod win_hook {
                     let prev_up_x = LAST_UP_X.swap(x, Ordering::Relaxed);
                     let prev_up_y = LAST_UP_Y.swap(y, Ordering::Relaxed);
                     let is_double_click = t.wrapping_sub(prev_up_t) <= 380
-                        && (x - prev_up_x).abs() <= 8
-                        && (y - prev_up_y).abs() <= 8;
+                        && x.saturating_sub(prev_up_x).unsigned_abs() <= 8
+                        && y.saturating_sub(prev_up_y).unsigned_abs() <= 8;
 
                     if is_drag_select || is_double_click {
                         if let Some(tx) = SENDER.get() {
@@ -96,6 +97,7 @@ mod win_hook {
             let (tx, mut rx) = mpsc::channel::<MouseAction>(16);
             let app_for_task = app.clone();
             tauri::async_runtime::spawn(async move {
+                let mut last_select_handled = Instant::now() - Duration::from_secs(10);
                 while let Some(action) = rx.recv().await {
                     match action {
                         MouseAction::Down(x, y) => {
@@ -104,19 +106,40 @@ mod win_hook {
                                 commands::hide_trigger_badge(&app_for_task);
                             }
                         }
-                        MouseAction::SelectUp(x, y) => {
+                        MouseAction::SelectUp(mut x, mut y) => {
+                            // Coalesce queued SelectUp bursts (e.g. triple-click or stale backlog)
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    MouseAction::Down(dx, dy) => {
+                                        if !commands::is_point_inside_trigger(&app_for_task, dx, dy)
+                                        {
+                                            commands::hide_trigger_badge(&app_for_task);
+                                        }
+                                    }
+                                    MouseAction::SelectUp(nx, ny) => {
+                                        x = nx;
+                                        y = ny;
+                                    }
+                                }
+                            }
+                            if last_select_handled.elapsed() < Duration::from_millis(140) {
+                                continue;
+                            }
+                            last_select_handled = Instant::now();
+
                             let state = app_for_task.state::<AppState>();
-                            let mode = state
+                            let (mode, excluded_apps) = state
                                 .config
                                 .lock()
                                 .map(|c| {
-                                    if !c.mouse_selection_translate {
+                                    let m = if !c.mouse_selection_translate {
                                         SelectionMode::ShortcutOnly
                                     } else {
                                         c.selection_mode.clone()
-                                    }
+                                    };
+                                    (m, c.excluded_apps.clone())
                                 })
-                                .unwrap_or(SelectionMode::ShortcutOnly);
+                                .unwrap_or((SelectionMode::ShortcutOnly, Vec::new()));
 
                             if mode == SelectionMode::ShortcutOnly {
                                 continue;
@@ -124,7 +147,7 @@ mod win_hook {
 
                             if state.overlay_visible.load(Ordering::Relaxed)
                                 || capture::is_foreground_our_process()
-                                || capture::is_foreground_blacklisted_for_auto_copy()
+                                || capture::is_foreground_blacklisted_for_auto_copy(&excluded_apps)
                             {
                                 continue;
                             }
@@ -153,36 +176,45 @@ mod win_hook {
 
     pub fn set_enabled(app: AppHandle, enabled: bool) {
         ensure_consumer_started(app);
+        let ctrl = HOOK_CTRL.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = ctrl.lock() else {
+            return;
+        };
 
         if enabled {
-            if HOOK_THREAD_ID.load(Ordering::SeqCst) != 0 {
+            if guard.is_some() {
                 return;
             }
+            let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Option<u32>>(1);
             std::thread::spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
-                if HOOK_THREAD_ID
-                    .compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_err()
-                {
-                    return;
-                }
+                // Force creation of the thread message queue BEFORE publishing tid so PostThreadMessageW never fails
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+
                 let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), None, 0) else {
-                    HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+                    let _ = ready_tx.send(None);
                     return;
                 };
-                let mut msg = MSG::default();
+                let _ = ready_tx.send(Some(tid));
+
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
                 let _ = UnhookWindowsHookEx(hook);
-                let _ = HOOK_THREAD_ID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst);
             });
-        } else {
-            let tid = HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
-            if tid != 0 {
-                unsafe {
-                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+
+            if let Ok(Some(tid)) = ready_rx.recv_timeout(Duration::from_secs(2)) {
+                *guard = Some(tid);
+            }
+        } else if let Some(tid) = guard.take() {
+            unsafe {
+                for _ in 0..5 {
+                    if PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }

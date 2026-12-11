@@ -1,12 +1,12 @@
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc as std_mpsc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncWriteExt, BufWriter};
@@ -17,7 +17,10 @@ const RAPID_OCR_GITHUB_URL: &str =
     "https://github.com/hiroi-sora/RapidOCR-json/releases/download/v0.2.0/RapidOCR-json_v0.2.0.7z";
 const RAPID_OCR_MIRROR_URL: &str =
     "https://gh-proxy.com/https://github.com/hiroi-sora/RapidOCR-json/releases/download/v0.2.0/RapidOCR-json_v0.2.0.7z";
+const RAPID_OCR_MIN_ARCHIVE_BYTES: u64 = 5_000_000;
 const IDLE_SHUTDOWN_MS: u64 = 10 * 60 * 1000;
+const OCR_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OCR_DIM: u32 = 2400;
 
 pub struct RapidOcrManager {
     process: Mutex<Option<RapidOcrProcess>>,
@@ -27,8 +30,8 @@ pub struct RapidOcrManager {
 
 struct RapidOcrProcess {
     child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    req_tx: std_mpsc::SyncSender<String>,
+    resp_rx: std_mpsc::Receiver<Result<String, String>>,
     #[cfg(target_os = "windows")]
     _job: Option<WinJobGuard>,
 }
@@ -221,23 +224,82 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+fn downscale_bgra8_if_needed(bgra: &[u8], w: u32, h: u32) -> (std::borrow::Cow<'_, [u8]>, u32, u32) {
+    if w <= MAX_OCR_DIM && h <= MAX_OCR_DIM {
+        return (std::borrow::Cow::Borrowed(bgra), w, h);
+    }
+    let scale = (MAX_OCR_DIM as f64) / (w.max(h) as f64);
+    let nw = ((w as f64) * scale).round().max(1.0) as u32;
+    let nh = ((h as f64) * scale).round().max(1.0) as u32;
+    let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for y in 0..nh {
+        let sy = ((y as u64) * (h as u64) / (nh as u64)).min((h - 1) as u64) as usize;
+        for x in 0..nw {
+            let sx = ((x as u64) * (w as u64) / (nw as u64)).min((w - 1) as u64) as usize;
+            let src_idx = (sy * (w as usize) + sx) * 4;
+            let dst_idx = ((y as usize) * (nw as usize) + (x as usize)) * 4;
+            dst[dst_idx..dst_idx + 4].copy_from_slice(&bgra[src_idx..src_idx + 4]);
+        }
+    }
+    (std::borrow::Cow::Owned(dst), nw, nh)
+}
+
 fn encode_bgra8_as_bmp_base64(bgra: &[u8], w: u32, h: u32) -> String {
-    let pixel_bytes = bgra.len() as u32;
+    let (pixels, pw, ph) = downscale_bgra8_if_needed(bgra, w, h);
+    let pixel_bytes = pixels.len() as u32;
     let file_size = 54u32.saturating_add(pixel_bytes);
-    let mut buf = Vec::with_capacity(54 + bgra.len());
+    let mut buf = Vec::with_capacity(54 + pixels.len());
     let mut header = [0u8; 54];
     header[0..2].copy_from_slice(b"BM");
     header[2..6].copy_from_slice(&file_size.to_le_bytes());
     header[10..14].copy_from_slice(&54u32.to_le_bytes());
     header[14..18].copy_from_slice(&40u32.to_le_bytes());
-    header[18..22].copy_from_slice(&(w as i32).to_le_bytes());
-    header[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes());
+    header[18..22].copy_from_slice(&(pw as i32).to_le_bytes());
+    header[22..26].copy_from_slice(&(-(ph as i32)).to_le_bytes());
     header[26..28].copy_from_slice(&1u16.to_le_bytes());
     header[28..30].copy_from_slice(&32u16.to_le_bytes());
     header[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
     buf.extend_from_slice(&header);
-    buf.extend_from_slice(bgra);
+    buf.extend_from_slice(&pixels);
     encode_base64(&buf)
+}
+
+fn should_join_hyphen(merged: &str, next_line: &str) -> bool {
+    if !merged.ends_with('-') {
+        return false;
+    }
+    let prev_char = merged[..merged.len() - 1].chars().next_back();
+    let next_char = next_line.chars().next();
+    matches!(prev_char, Some(p) if p.is_ascii_alphabetic())
+        && matches!(next_char, Some(n) if n.is_ascii_lowercase())
+}
+
+fn is_valid_7z_archive(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < RAPID_OCR_MIN_ARCHIVE_BYTES {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 6];
+    f.read_exact(&mut magic).is_ok() && magic == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]
+}
+
+fn is_safe_archive_entry_path(entry_name: &str) -> bool {
+    let p = Path::new(entry_name);
+    if p.is_absolute() {
+        return false;
+    }
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 fn spawn_rapid_process(exe_path: &Path) -> Result<RapidOcrProcess, String> {
@@ -273,7 +335,7 @@ fn spawn_rapid_process(exe_path: &Path) -> Result<RapidOcrProcess, String> {
     #[cfg(target_os = "windows")]
     let job = attach_kill_on_close_job(&child);
 
-    let stdin = child
+    let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| "无法获取 RapidOCR stdin".to_string())?;
@@ -281,36 +343,72 @@ fn spawn_rapid_process(exe_path: &Path) -> Result<RapidOcrProcess, String> {
         .stdout
         .take()
         .ok_or_else(|| "无法获取 RapidOCR stdout".to_string())?;
-    let mut stdout = BufReader::new(raw_stdout);
 
-    // Wait for "OCR init completed" banner using raw byte reads (immune to GBK/non-UTF-8 bytes)
-    let mut raw_line = Vec::with_capacity(256);
-    let mut ready = false;
-    for _ in 0..40 {
-        raw_line.clear();
-        match stdout.read_until(b'\n', &mut raw_line) {
-            Ok(0) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&raw_line);
-                if text.contains("OCR init completed") {
-                    ready = true;
+    let (init_tx, init_rx) = std_mpsc::sync_channel::<bool>(1);
+    let (req_tx, req_rx) = std_mpsc::sync_channel::<String>(1);
+    let (resp_tx, resp_rx) = std_mpsc::sync_channel::<Result<String, String>>(1);
+
+    // Dedicated I/O worker thread so callers can enforce strict timeouts and never deadlock
+    std::thread::spawn(move || {
+        let mut stdout = BufReader::new(raw_stdout);
+        let mut raw_line = Vec::with_capacity(256);
+        let mut ready = false;
+        for _ in 0..40 {
+            raw_line.clear();
+            match stdout.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&raw_line);
+                    if text.contains("OCR init completed") {
+                        ready = true;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = init_tx.send(ready);
+        if !ready {
+            return;
+        }
+
+        let mut resp_bytes = Vec::with_capacity(4096);
+        while let Ok(payload) = req_rx.recv() {
+            if let Err(e) = writeln!(stdin, "{payload}").and_then(|_| stdin.flush()) {
+                let _ = resp_tx.send(Err(format!("发送 OCR 请求失败: {e}")));
+                break;
+            }
+            resp_bytes.clear();
+            match stdout.read_until(b'\n', &mut resp_bytes) {
+                Ok(0) => {
+                    let _ = resp_tx.send(Err("RapidOCR 进程意外关闭".into()));
                     break;
                 }
+                Err(e) => {
+                    let _ = resp_tx.send(Err(format!("读取 OCR 响应失败: {e}")));
+                    break;
+                }
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&resp_bytes).into_owned();
+                    if resp_tx.send(Ok(text)).is_err() {
+                        break;
+                    }
+                }
             }
-            Err(_) => break,
         }
-    }
+    });
 
+    let ready = init_rx.recv_timeout(OCR_IO_TIMEOUT).unwrap_or(false);
     if !ready {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("RapidOCR-json 初始化失败".into());
+        return Err("RapidOCR-json 初始化失败或超时".into());
     }
 
     Ok(RapidOcrProcess {
         child,
-        stdin,
-        stdout,
+        req_tx,
+        resp_rx,
         #[cfg(target_os = "windows")]
         _job: job,
     })
@@ -367,9 +465,17 @@ impl RapidOcrManager {
         if last == 0 || now_ms().saturating_sub(last) < IDLE_SHUTDOWN_MS {
             return;
         }
-        let is_running = self.process.lock().map(|g| g.is_some()).unwrap_or(false);
-        if is_running {
-            self.stop();
+        let taken = self.process.lock().ok().and_then(|mut g| {
+            let cur_last = self.last_used_ms.load(Ordering::SeqCst);
+            if cur_last == 0 || now_ms().saturating_sub(cur_last) < IDLE_SHUTDOWN_MS {
+                None
+            } else {
+                g.take()
+            }
+        });
+        if let Some(mut proc) = taken {
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
             if let Ok(st) = self.status(app) {
                 let _ = app.emit("rapid_ocr:status", st);
             }
@@ -389,10 +495,18 @@ impl RapidOcrManager {
         let root = rapid_root_dir(app)?;
         let archive_path = root.join("RapidOCR-json_v0.2.0.7z");
         let part_path = archive_path.with_extension("part");
+        let url_meta_path = archive_path.with_extension("part.url");
         let url = match mirror {
             "gh_proxy" => RAPID_OCR_MIRROR_URL,
             _ => RAPID_OCR_GITHUB_URL,
         };
+
+        // Reset partial file if mirror/URL changed to prevent concatenating mismatched bytes
+        let prev_url = fs::read_to_string(&url_meta_path).unwrap_or_default();
+        if prev_url.trim() != url {
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::write(&url_meta_path, url);
+        }
 
         let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let mut req = shared_http_client().get(url);
@@ -418,6 +532,16 @@ impl RapidOcrManager {
         let status = resp.status();
         if !status.is_success() && status.as_u16() != 206 {
             return Err(format!("下载 RapidOCR 返回错误状态码: {status}"));
+        }
+        if let Some(ct) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if ct.to_ascii_lowercase().contains("text/html") {
+                let _ = fs::remove_file(&part_path);
+                return Err("下载源返回了 HTML 错误页面，请切换下载源重试".into());
+            }
         }
 
         let resuming = status.as_u16() == 206 && existing_len > 0;
@@ -486,18 +610,29 @@ impl RapidOcrManager {
                 "RapidOCR 下载中断（{downloaded}/{total} 字节），再次点击可断点续传"
             ));
         }
+        if !is_valid_7z_archive(&part_path) {
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&url_meta_path);
+            return Err("下载的 RapidOCR 压缩包校验失败（文件损坏或非 7z 归档），请切换下载源重试".into());
+        }
 
         if archive_path.exists() {
             let _ = fs::remove_file(&archive_path);
         }
         fs::rename(&part_path, &archive_path).map_err(|e| format!("保存压缩包失败: {e}"))?;
+        let _ = fs::remove_file(&url_meta_path);
 
         emit_progress(app, "extracting", 100, 100, "正在解压 RapidOCR 引擎与模型...");
         let src = archive_path.clone();
         let dst = root.clone();
         tokio::task::spawn_blocking(move || {
-            sevenz_rust::decompress_file(&src, &dst)
-                .map_err(|e| format!("解压 RapidOCR 7z 失败: {e}"))
+            sevenz_rust::decompress_file_with_extract_fn(&src, &dst, |entry, reader, dest| {
+                if !is_safe_archive_entry_path(entry.name()) {
+                    return Err(sevenz_rust::Error::other("检测到非法压缩包路径，已中止解压"));
+                }
+                sevenz_rust::default_entry_extract_fn(entry, reader, dest)
+            })
+            .map_err(|e| format!("解压 RapidOCR 7z 失败: {e}"))
         })
         .await
         .map_err(|e| format!("解压线程异常: {e}"))??;
@@ -515,6 +650,9 @@ impl RapidOcrManager {
     }
 
     pub fn delete(&self, app: &AppHandle) -> Result<RapidOcrStatus, String> {
+        if self.download_in_progress.load(Ordering::SeqCst) {
+            return Err("RapidOCR 正在下载安装中，请等待完成后再删除".into());
+        }
         self.stop();
         let root = rapid_root_dir(app)?;
         if root.exists() {
@@ -526,7 +664,7 @@ impl RapidOcrManager {
         Ok(st)
     }
 
-    /// Blocking recognition call (intended to run inside `spawn_blocking`).
+    /// Blocking recognition call (intended to run inside `spawn_blocking`) with strict timeout.
     pub fn recognize_bgra8_blocking(
         &self,
         app: &AppHandle,
@@ -538,7 +676,11 @@ impl RapidOcrManager {
         let exe = find_rapid_exe(&root).ok_or_else(|| "RapidOCR 尚未安装".to_string())?;
 
         let b64 = encode_bgra8_as_bmp_base64(bgra, width, height);
-        let payload = json!({ "image_base64": b64 }).to_string();
+        // Build JSON directly without an extra serde_json::Value clone
+        let mut payload = String::with_capacity(b64.len() + 24);
+        payload.push_str(r#"{"image_base64":""#);
+        payload.push_str(&b64);
+        payload.push_str(r#""}"#);
 
         let mut spawned_now = false;
         let res = {
@@ -552,6 +694,10 @@ impl RapidOcrManager {
                 None => true,
             };
             if need_spawn {
+                if let Some(mut old) = guard.take() {
+                    let _ = old.child.kill();
+                    let _ = old.child.wait();
+                }
                 *guard = Some(spawn_rapid_process(&exe)?);
                 spawned_now = true;
             }
@@ -560,36 +706,34 @@ impl RapidOcrManager {
                 .as_mut()
                 .ok_or_else(|| "RapidOCR 进程不可用".to_string())?;
 
-            if let Err(e) = writeln!(proc.stdin, "{payload}").and_then(|_| proc.stdin.flush()) {
+            if proc.req_tx.send(payload).is_err() {
                 if let Some(mut dead) = guard.take() {
                     let _ = dead.child.kill();
                     let _ = dead.child.wait();
                 }
-                return Err(format!("发送 OCR 请求失败: {e}"));
+                return Err("RapidOCR 管道已断开".into());
             }
 
-            let mut resp_bytes = Vec::with_capacity(4096);
-            match proc.stdout.read_until(b'\n', &mut resp_bytes) {
-                Ok(0) => {
+            let resp_text = match proc.resp_rx.recv_timeout(OCR_IO_TIMEOUT) {
+                Ok(Ok(txt)) => txt,
+                Ok(Err(e)) => {
                     if let Some(mut dead) = guard.take() {
                         let _ = dead.child.kill();
                         let _ = dead.child.wait();
                     }
-                    return Err("RapidOCR 进程意外关闭".into());
+                    return Err(e);
                 }
-                Err(e) => {
+                Err(_) => {
                     if let Some(mut dead) = guard.take() {
                         let _ = dead.child.kill();
                         let _ = dead.child.wait();
                     }
-                    return Err(format!("读取 OCR 响应失败: {e}"));
+                    return Err("RapidOCR 识别超时（15秒），已自动重启保护".into());
                 }
-                Ok(_) => {}
-            }
+            };
 
             self.last_used_ms.store(now_ms(), Ordering::SeqCst);
 
-            let resp_text = String::from_utf8_lossy(&resp_bytes);
             let parsed: Value = match serde_json::from_str(resp_text.trim()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -623,7 +767,7 @@ impl RapidOcrManager {
                     if cleaned.is_empty() {
                         continue;
                     }
-                    if merged.ends_with('-') && !cleaned.starts_with(' ') {
+                    if should_join_hyphen(&merged, cleaned) {
                         merged.pop();
                         merged.push_str(cleaned);
                     } else {

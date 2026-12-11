@@ -1,7 +1,7 @@
 {
   "name": "snaptrans",
   "private": true,
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "SnapTrans (秒译) - Lightweight Windows screenshot OCR & LLM desktop translator",
   "type": "module",
   "scripts": {
@@ -12,8 +12,6 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.3.0",
-    "@tauri-apps/plugin-clipboard-manager": "^2.2.0",
-    "@tauri-apps/plugin-global-shortcut": "^2.2.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod local_llm;
 mod mouse_hook;
+mod native_trigger;
 mod ocr;
 mod providers;
 mod security;
@@ -10,7 +11,7 @@ mod shortcuts;
 mod tray;
 mod updater;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
@@ -24,7 +25,7 @@ use ocr::rapid::RapidOcrManager;
 
 fn spawn_clipboard_watcher(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut last_text = String::new();
+        let mut last_emitted: Option<(String, std::time::Instant)> = None;
         let notify = {
             let state = app.state::<AppState>();
             state
@@ -54,25 +55,59 @@ fn spawn_clipboard_watcher(app: tauri::AppHandle) {
             tokio::time::sleep(Duration::from_millis(350)).await;
 
             let state = app.state::<AppState>();
-            if state.suppress_clipboard_watch.load(Ordering::SeqCst) {
+            if state.clipboard_suppress_count.load(Ordering::SeqCst) > 0 {
                 continue;
             }
 
             let seq = capture::get_clipboard_sequence_number();
-            let prev = state.last_clipboard_seq.swap(seq, Ordering::SeqCst);
-            if seq == prev {
+            if seq == state.last_clipboard_seq.load(Ordering::SeqCst) {
+                continue;
+            }
+            // Re-check suppress counter after reading seq to eliminate TOCTOU with our own writes
+            if state.clipboard_suppress_count.load(Ordering::SeqCst) > 0 {
                 continue;
             }
 
-            if let Ok(text) = app.clipboard().read_text() {
+            // Read clipboard off async worker with brief retries in case source app hasn't called CloseClipboard()
+            let app_read = app.clone();
+            let read_res = tokio::task::spawn_blocking(move || {
+                for attempt in 0..3 {
+                    match app_read.clipboard().read_text() {
+                        Ok(txt) => return Some(txt),
+                        Err(_) if attempt < 2 => std::thread::sleep(Duration::from_millis(20)),
+                        Err(_) => return None,
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+
+            // Re-check suppress counter in case our own write occurred during the read
+            if state.clipboard_suppress_count.load(Ordering::SeqCst) > 0 {
+                continue;
+            }
+            state.last_clipboard_seq.store(seq, Ordering::SeqCst);
+
+            if let Some(text) = read_res {
                 let trimmed = text.trim();
-                if !trimmed.is_empty() && trimmed != last_text {
-                    last_text = trimmed.to_string();
+                // Skip empty or overly huge text (>20k chars) to avoid accidental freezes
+                if trimmed.is_empty() || trimmed.chars().count() > 20_000 {
+                    continue;
+                }
+                let is_dup_recent = last_emitted
+                    .as_ref()
+                    .map(|(prev, at)| prev == trimmed && at.elapsed() < Duration::from_secs(2))
+                    .unwrap_or(false);
+                if !is_dup_recent {
+                    let payload = trimmed.to_string();
+                    last_emitted = Some((payload.clone(), std::time::Instant::now()));
                     let app_show = app.clone();
                     let _ = app.run_on_main_thread(move || {
                         commands::show_main_window(&app_show);
                     });
-                    let _ = app.emit("snaptrans:incoming-text", last_text.clone());
+                    let _ = app.emit("snaptrans:incoming-text", payload);
                 }
             }
         }
@@ -83,9 +118,13 @@ fn spawn_idle_watchdog(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            let state = app.state::<AppState>();
-            state.local_llm.stop_if_idle(&app);
-            state.rapid_ocr.stop_if_idle(&app);
+            let app_bg = app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let state = app_bg.state::<AppState>();
+                state.local_llm.stop_if_idle(&app_bg);
+                state.rapid_ocr.stop_if_idle(&app_bg);
+            })
+            .await;
         }
     });
 }
@@ -107,14 +146,13 @@ pub fn run() {
             let initial_shortcuts = loaded.shortcuts.clone();
             let initial_hook_enabled = loaded.mouse_selection_translate
                 && loaded.selection_mode != SelectionMode::ShortcutOnly;
-            let initial_badge_enabled =
-                loaded.mouse_selection_translate && loaded.selection_mode == SelectionMode::Badge;
 
             app.manage(AppState {
                 config: Mutex::new(loaded),
                 pinned: Mutex::new(false),
                 captured_screen: Mutex::new(None),
-                suppress_clipboard_watch: AtomicBool::new(false),
+                clipboard_suppress_count: AtomicUsize::new(0),
+                capture_selection_in_flight: AtomicBool::new(false),
                 last_clipboard_seq: AtomicU32::new(capture::get_clipboard_sequence_number()),
                 last_shown_ms: AtomicU64::new(0),
                 auto_hide_suspended: AtomicBool::new(false),
@@ -122,10 +160,14 @@ pub fn run() {
                 badge_anchor: Mutex::new(None),
                 badge_generation: AtomicU64::new(0),
                 trigger_visible: AtomicBool::new(false),
+                trigger_hover_paused: AtomicBool::new(false),
                 trigger_rect: Mutex::new((0, 0, 0, 0)),
                 overlay_visible: AtomicBool::new(false),
                 overlay_opening: AtomicBool::new(false),
+                overlay_session_id: AtomicU64::new(0),
                 shortcuts_suspended: AtomicBool::new(false),
+                updating: AtomicBool::new(false),
+                tray_toggle_sel_item: Mutex::new(None),
                 clipboard_watch_notify: Arc::new(Notify::new()),
                 local_llm: LocalLlmManager::default(),
                 rapid_ocr: RapidOcrManager::default(),
@@ -137,10 +179,6 @@ pub fn run() {
             spawn_clipboard_watcher(app.handle().clone());
             spawn_idle_watchdog(app.handle().clone());
             mouse_hook::start_mouse_selection_hook(app.handle().clone(), initial_hook_enabled);
-            commands::prewarm_overlay_window(app.handle().clone());
-            if initial_badge_enabled {
-                commands::prewarm_trigger_window(app.handle().clone());
-            }
 
             // Show main window immediately unless launched with `--silent` (Windows autostart)
             let silent_boot = std::env::args().any(|a| a == "--silent");
@@ -201,6 +239,7 @@ pub fn run() {
             commands::capture_and_ocr,
             commands::capture_selection_text,
             commands::trigger_selection_from_badge,
+            commands::set_trigger_hover_paused,
             commands::cancel_translation,
             commands::translate_text_stream,
             commands::test_provider_connection,
@@ -221,6 +260,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            mouse_hook::set_mouse_hook_enabled(app_handle.clone(), false);
+            shortcuts::unregister_all_shortcuts(app_handle);
+            commands::destroy_trigger_window(app_handle);
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.local_llm.stop();
                 state.rapid_ocr.stop();
