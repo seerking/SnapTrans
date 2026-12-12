@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-const BMP_HEADER_LEN: usize = 54;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VirtualScreenBounds {
@@ -9,6 +11,36 @@ pub struct VirtualScreenBounds {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+/// Physical pixel rectangle relative to the virtual screen origin `(0, 0)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl CaptureRect {
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+/// Monitor rectangle relative to virtual screen origin, plus its DPI scale factor.
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorRect {
+    pub rect: CaptureRect,
+    pub dpi: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -21,21 +53,19 @@ pub struct OcrRegion {
     pub height: u32,
 }
 
-/// Single-allocation captured screen buffer: 54-byte 32-bit top-down BMP header followed
-/// directly by raw BGRA8 pixels, wrapped in Arc to eliminate lock-held clones.
+/// Captured virtual desktop frame in raw 32-bit top-down BGRA8 pixels, plus Z-ordered visible
+/// window rects and per-monitor rects for instant PixPin-style snapping and DPI-aware HUD layout.
 #[derive(Debug, Clone)]
 pub struct CapturedScreen {
     pub bounds: VirtualScreenBounds,
-    pub bmp: Arc<Vec<u8>>,
+    pub pixels: Arc<Vec<u8>>,
+    pub windows: Vec<CaptureRect>,
+    pub monitors: Vec<MonitorRect>,
 }
 
 impl CapturedScreen {
     pub fn pixels(&self) -> &[u8] {
-        if self.bmp.len() > BMP_HEADER_LEN {
-            &self.bmp[BMP_HEADER_LEN..]
-        } else {
-            &[]
-        }
+        &self.pixels
     }
 
     /// Crops a sub-region (relative to `bounds` origin) with safe clamping.
@@ -73,27 +103,24 @@ impl CapturedScreen {
 
         Ok((out, cw, ch))
     }
-}
 
-#[cfg(target_os = "windows")]
-fn write_bmp_header(dst: &mut [u8], w: u32, h: u32, pixel_bytes: u32) {
-    let file_size = (BMP_HEADER_LEN as u32).saturating_add(pixel_bytes);
-    dst[0..2].copy_from_slice(b"BM");
-    dst[2..6].copy_from_slice(&file_size.to_le_bytes());
-    dst[6..10].copy_from_slice(&0u32.to_le_bytes());
-    dst[10..14].copy_from_slice(&(BMP_HEADER_LEN as u32).to_le_bytes());
-
-    dst[14..18].copy_from_slice(&40u32.to_le_bytes());
-    dst[18..22].copy_from_slice(&(w as i32).to_le_bytes());
-    dst[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes()); // top-down DIB
-    dst[26..28].copy_from_slice(&1u16.to_le_bytes());
-    dst[28..30].copy_from_slice(&32u16.to_le_bytes());
-    dst[30..34].copy_from_slice(&0u32.to_le_bytes());
-    dst[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
-    dst[38..42].copy_from_slice(&0i32.to_le_bytes());
-    dst[42..46].copy_from_slice(&0i32.to_le_bytes());
-    dst[46..50].copy_from_slice(&0u32.to_le_bytes());
-    dst[50..54].copy_from_slice(&0u32.to_le_bytes());
+    /// Returns the monitor containing `(x, y)` (virtual-screen-relative), or the first monitor.
+    pub fn monitor_at(&self, x: i32, y: i32) -> MonitorRect {
+        for m in &self.monitors {
+            if m.rect.contains(x, y) {
+                return *m;
+            }
+        }
+        self.monitors.first().copied().unwrap_or(MonitorRect {
+            rect: CaptureRect {
+                left: 0,
+                top: 0,
+                right: self.bounds.width as i32,
+                bottom: self.bounds.height as i32,
+            },
+            dpi: 96,
+        })
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -127,19 +154,191 @@ pub fn get_virtual_screen_bounds() -> VirtualScreenBounds {
     }
 }
 
-/// Captures the entire virtual desktop directly into a single BMP+BGRA8 buffer.
+/// Enumerates visible top-level windows in Z-order (front-to-back) using DWM extended frame bounds
+/// to exclude invisible drop-shadow borders and cloaked UWP/virtual-desktop windows.
+#[cfg(target_os = "windows")]
+pub fn enumerate_visible_windows(bounds: VirtualScreenBounds) -> Vec<CaptureRect> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+
+    struct EnumCtx {
+        bounds: VirtualScreenBounds,
+        our_pid: u32,
+        out: Vec<CaptureRect>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
+
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == ctx.our_pid {
+            return BOOL(1);
+        }
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        // Skip transparent click-through overlays and tiny helper tool windows
+        if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+            return BOOL(1);
+        }
+
+        // Skip cloaked windows (background UWP apps, other virtual desktops)
+        let mut cloaked: u32 = 0;
+        let cloak_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok();
+        if cloak_ok && cloaked != 0 {
+            return BOOL(1);
+        }
+
+        let mut r = RECT::default();
+        let dwm_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !dwm_ok && GetWindowRect(hwnd, &mut r).is_err() {
+            return BOOL(1);
+        }
+
+        let max_w = ctx.bounds.width as i32;
+        let max_h = ctx.bounds.height as i32;
+        let left = (r.left - ctx.bounds.x).clamp(0, max_w);
+        let top = (r.top - ctx.bounds.y).clamp(0, max_h);
+        let right = (r.right - ctx.bounds.x).clamp(0, max_w);
+        let bottom = (r.bottom - ctx.bounds.y).clamp(0, max_h);
+
+        let w = right - left;
+        let h = bottom - top;
+        if w < 24 || h < 24 {
+            return BOOL(1);
+        }
+        // Skip full-desktop Program Manager / Shell worker windows that would shadow desktop snapping
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && w >= max_w && h >= max_h {
+            return BOOL(1);
+        }
+
+        ctx.out.push(CaptureRect {
+            left,
+            top,
+            right,
+            bottom,
+        });
+        BOOL(1)
+    }
+
+    let mut ctx = EnumCtx {
+        bounds,
+        our_pid: unsafe { GetCurrentProcessId() },
+        out: Vec::with_capacity(32),
+    };
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
+    }
+
+    ctx.out
+}
+
+#[cfg(target_os = "windows")]
+pub fn enumerate_monitors(bounds: VirtualScreenBounds) -> Vec<MonitorRect> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    struct MonCtx {
+        bounds: VirtualScreenBounds,
+        out: Vec<MonitorRect>,
+    }
+
+    unsafe extern "system" fn mon_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _lprect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut MonCtx);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            let r = info.rcMonitor;
+            let max_w = ctx.bounds.width as i32;
+            let max_h = ctx.bounds.height as i32;
+            ctx.out.push(MonitorRect {
+                rect: CaptureRect {
+                    left: (r.left - ctx.bounds.x).clamp(0, max_w),
+                    top: (r.top - ctx.bounds.y).clamp(0, max_h),
+                    right: (r.right - ctx.bounds.x).clamp(0, max_w),
+                    bottom: (r.bottom - ctx.bounds.y).clamp(0, max_h),
+                },
+                dpi: dpi_x.clamp(96, 384),
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = MonCtx {
+        bounds,
+        out: Vec::with_capacity(4),
+    };
+
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(mon_proc),
+            LPARAM(&mut ctx as *mut MonCtx as isize),
+        );
+    }
+
+    ctx.out
+}
+
+/// Captures the entire virtual desktop directly via `CreateDIBSection` + `BitBlt`,
+/// avoiding the extra `CreateCompatibleBitmap` + `GetDIBits` copy.
 #[cfg(target_os = "windows")]
 pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
+    use std::ffi::c_void;
     use std::mem::size_of;
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        SRCCOPY,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
     };
 
     let bounds = get_virtual_screen_bounds();
     let width = bounds.width as i32;
     let height = bounds.height as i32;
+
+    // Collect window & monitor metadata right before/alongside capture
+    let windows = enumerate_visible_windows(bounds);
+    let monitors = enumerate_monitors(bounds);
 
     unsafe {
         let screen_dc = GetDC(None);
@@ -151,15 +350,39 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             ReleaseDC(None, screen_dc);
             return Err("CreateCompatibleDC 失败".into());
         }
-        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-        if bitmap.is_invalid() {
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
+        let Ok(dib) = dib else {
             let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
-            return Err("CreateCompatibleBitmap 失败".into());
+            return Err("CreateDIBSection 失败".into());
+        };
+        if dib.is_invalid() || bits_ptr.is_null() {
+            if !dib.is_invalid() {
+                let _ = DeleteObject(dib);
+            }
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return Err("CreateDIBSection 返回空指针".into());
         }
-        let old_obj = SelectObject(mem_dc, bitmap);
+
+        let old_obj = SelectObject(mem_dc, dib);
         if old_obj.is_invalid() {
-            let _ = DeleteObject(bitmap);
+            let _ = DeleteObject(dib);
             let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
             return Err("SelectObject 失败".into());
@@ -177,59 +400,29 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             SRCCOPY,
         );
 
-        // Win32 GDI contract: bitmap MUST NOT be selected into any DC when calling GetDIBits
-        SelectObject(mem_dc, old_obj);
-
-        if blt_ok.is_err() {
-            let _ = DeleteObject(bitmap);
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(None, screen_dc);
-            return Err("截屏 BitBlt 失败".into());
-        }
-
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
+        let pixel_bytes = (width as usize) * (height as usize) * 4;
+        let pixels = if blt_ok.is_ok() {
+            let src = std::slice::from_raw_parts(bits_ptr as *const u8, pixel_bytes);
+            // Single memcpy out of GDI DIB memory into owned Rust Vec
+            let mut buf = Vec::with_capacity(pixel_bytes);
+            buf.extend_from_slice(src);
+            Ok(buf)
+        } else {
+            Err("截屏 BitBlt 失败".to_string())
         };
 
-        let pixel_bytes = (width as usize) * (height as usize) * 4;
-        let mut bmp = vec![0u8; BMP_HEADER_LEN + pixel_bytes];
-        write_bmp_header(
-            &mut bmp[..BMP_HEADER_LEN],
-            bounds.width,
-            bounds.height,
-            pixel_bytes as u32,
-        );
-
-        let lines = GetDIBits(
-            mem_dc,
-            bitmap,
-            0,
-            height as u32,
-            Some(bmp[BMP_HEADER_LEN..].as_mut_ptr() as *mut _),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        );
-
-        let _ = DeleteObject(bitmap);
+        SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(dib);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(None, screen_dc);
 
-        if lines == 0 {
-            return Err("截屏读取像素失败".into());
-        }
+        let pixels = pixels?;
 
         Ok(CapturedScreen {
             bounds,
-            bmp: Arc::new(bmp),
+            pixels: Arc::new(pixels),
+            windows,
+            monitors,
         })
     }
 }
@@ -237,6 +430,127 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
 #[cfg(not(target_os = "windows"))]
 pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
     Err("屏幕捕获模块仅支持 Windows 平台".into())
+}
+
+/// Copies a cropped top-down BGRA8 image directly into the Windows clipboard as `CF_DIB`.
+#[cfg(target_os = "windows")]
+pub fn copy_bgra8_to_clipboard(bgra: &[u8], width: u32, height: u32) -> Result<(), String> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_DIB: u32 = 8;
+
+    let row_bytes = (width as usize) * 4;
+    let pixel_bytes = row_bytes * (height as usize);
+    if bgra.len() < pixel_bytes || width == 0 || height == 0 {
+        return Err("图像数据无效".into());
+    }
+
+    let header_size = size_of::<BITMAPINFOHEADER>();
+    let total_size = header_size + pixel_bytes;
+
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total_size)
+            .map_err(|e| format!("分配剪贴板内存失败: {e}"))?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("锁定剪贴板内存失败".into());
+        }
+
+        // Write bottom-up BITMAPINFOHEADER for maximum compatibility across Windows apps
+        let header = BITMAPINFOHEADER {
+            biSize: header_size as u32,
+            biWidth: width as i32,
+            biHeight: height as i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: pixel_bytes as u32,
+            ..Default::default()
+        };
+        std::ptr::copy_nonoverlapping(
+            &header as *const BITMAPINFOHEADER as *const u8,
+            ptr,
+            header_size,
+        );
+
+        let dst_pixels = std::slice::from_raw_parts_mut(ptr.add(header_size), pixel_bytes);
+        for y in 0..(height as usize) {
+            let src_row = (height as usize - 1 - y) * row_bytes;
+            let dst_row = y * row_bytes;
+            dst_pixels[dst_row..dst_row + row_bytes]
+                .copy_from_slice(&bgra[src_row..src_row + row_bytes]);
+        }
+        let _ = GlobalUnlock(hmem);
+
+        if OpenClipboard(None).is_err() {
+            let _ = GlobalFree(hmem);
+            return Err("打开剪贴板失败".into());
+        }
+        let _ = EmptyClipboard();
+        let set_res = SetClipboardData(CF_DIB, HANDLE(hmem.0));
+        let _ = CloseClipboard();
+
+        if set_res.is_err() {
+            let _ = GlobalFree(hmem);
+            return Err("写入图片到剪贴板失败".into());
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn copy_bgra8_to_clipboard(_bgra: &[u8], _width: u32, _height: u32) -> Result<(), String> {
+    Err("仅 Windows 支持复制图片到剪贴板".into())
+}
+
+/// Saves a cropped top-down BGRA8 image as an opaque RGB PNG into `dir`.
+pub fn save_bgra8_to_png(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    let pixel_count = (width as usize) * (height as usize);
+    if bgra.len() < pixel_count * 4 || width == 0 || height == 0 {
+        return Err("图像数据无效".into());
+    }
+
+    fs::create_dir_all(dir).map_err(|e| format!("创建截图保存目录失败: {e}"))?;
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("SnapTrans_{ts}.png"));
+
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for px in bgra[..pixel_count * 4].chunks_exact(4) {
+        rgb.push(px[2]); // R
+        rgb.push(px[1]); // G
+        rgb.push(px[0]); // B
+    }
+
+    let file = File::create(&path).map_err(|e| format!("创建 PNG 文件失败: {e}"))?;
+    let w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("写入 PNG 头失败: {e}"))?;
+    writer
+        .write_image_data(&rgb)
+        .map_err(|e| format!("写入 PNG 像素失败: {e}"))?;
+
+    Ok(path)
 }
 
 /// Returns the monitor work area `(left, top, right, bottom)` in physical pixels for a screen point.

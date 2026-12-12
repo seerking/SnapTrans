@@ -1,5 +1,6 @@
 export type ProviderKind = "openai_compatible" | "deepl" | "local_hunyuan";
 export type SelectionMode = "badge" | "auto" | "shortcut_only";
+export type ScreenshotMode = "adjustable" | "instant";
 export type OcrEngineKind = "rapid_ocr" | "windows_ocr";
 export type SettingsTab = "offline" | "shortcuts" | "providers";
 
@@ -26,6 +27,7 @@ export interface AppConfig {
   targetLang: string;
   mouseSelectionTranslate: boolean;
   selectionMode: SelectionMode;
+  screenshotMode: ScreenshotMode;
   ocrEngine: OcrEngineKind;
   excludedApps: string[];
   autoUnwrapLines: boolean;
@@ -125,6 +127,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   targetLang: "zh-CN",
   mouseSelectionTranslate: true,
   selectionMode: "badge",
+  screenshotMode: "adjustable",
   ocrEngine: "rapid_ocr",
   excludedApps: [],
   autoUnwrapLines: false,

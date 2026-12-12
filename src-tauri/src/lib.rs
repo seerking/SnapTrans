@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod local_llm;
 mod mouse_hook;
+mod native_overlay;
 mod native_trigger;
 mod ocr;
 mod providers;
@@ -150,7 +151,6 @@ pub fn run() {
             app.manage(AppState {
                 config: Mutex::new(loaded),
                 pinned: Mutex::new(false),
-                captured_screen: Mutex::new(None),
                 clipboard_suppress_count: AtomicUsize::new(0),
                 capture_selection_in_flight: AtomicBool::new(false),
                 last_clipboard_seq: AtomicU32::new(capture::get_clipboard_sequence_number()),
@@ -164,7 +164,6 @@ pub fn run() {
                 trigger_rect: Mutex::new((0, 0, 0, 0)),
                 overlay_visible: AtomicBool::new(false),
                 overlay_opening: AtomicBool::new(false),
-                overlay_session_id: AtomicU64::new(0),
                 shortcuts_suspended: AtomicBool::new(false),
                 updating: AtomicBool::new(false),
                 tray_toggle_sel_item: Mutex::new(None),
@@ -233,10 +232,6 @@ pub fn run() {
             commands::paste_text_to_active_window,
             commands::open_screenshot_overlay,
             commands::close_screenshot_overlay,
-            commands::get_overlay_meta,
-            commands::show_screenshot_overlay,
-            commands::get_screenshot_bmp,
-            commands::capture_and_ocr,
             commands::capture_selection_text,
             commands::trigger_selection_from_badge,
             commands::set_trigger_hover_paused,
@@ -263,6 +258,7 @@ pub fn run() {
             mouse_hook::set_mouse_hook_enabled(app_handle.clone(), false);
             shortcuts::unregister_all_shortcuts(app_handle);
             commands::destroy_trigger_window(app_handle);
+            commands::destroy_overlay_window(app_handle);
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.local_llm.stop();
                 state.rapid_ocr.stop();

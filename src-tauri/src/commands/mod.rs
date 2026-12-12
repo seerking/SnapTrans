@@ -1,19 +1,16 @@
-use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{
-    ipc::Response, menu::MenuItem, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize,
-    State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
-};
+use tauri::{menu::MenuItem, AppHandle, Emitter, Manager, PhysicalPosition, State, Wry};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 use crate::capture::{self, CapturedScreen, OcrRegion};
-use crate::config::{self, AppConfig, OcrEngineKind, ProviderConfig, SelectionMode};
+use crate::config::{self, AppConfig, OcrEngineKind, ProviderConfig, ScreenshotMode, SelectionMode};
 use crate::local_llm::{LocalLlmManager, LocalLlmStatus};
 use crate::mouse_hook;
+use crate::native_overlay::{self, OverlayAction, OverlayOptions};
 use crate::ocr::{
     self,
     rapid::{RapidOcrManager, RapidOcrStatus},
@@ -27,7 +24,6 @@ use crate::updater::{self, UpdateInfo};
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub pinned: Mutex<bool>,
-    pub captured_screen: Mutex<Option<CapturedScreen>>,
     pub clipboard_suppress_count: AtomicUsize,
     pub capture_selection_in_flight: AtomicBool,
     pub last_clipboard_seq: AtomicU32,
@@ -41,20 +37,12 @@ pub struct AppState {
     pub trigger_rect: Mutex<(i32, i32, i32, i32)>,
     pub overlay_visible: AtomicBool,
     pub overlay_opening: AtomicBool,
-    pub overlay_session_id: AtomicU64,
     pub shortcuts_suspended: AtomicBool,
     pub updating: AtomicBool,
     pub tray_toggle_sel_item: Mutex<Option<Arc<MenuItem<Wry>>>>,
     pub clipboard_watch_notify: Arc<Notify>,
     pub local_llm: LocalLlmManager,
     pub rapid_ocr: RapidOcrManager,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OverlayActivatePayload {
-    pub physical_width: u32,
-    pub physical_height: u32,
 }
 
 struct BoolResetGuard<'a>(&'a AtomicBool);
@@ -168,45 +156,6 @@ pub fn toggle_main_window(app: &AppHandle) {
     }
 }
 
-fn ensure_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
-    if let Some(existing) = app.get_webview_window("overlay") {
-        return Ok(existing);
-    }
-
-    let win = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
-        .title("SnapTrans Screenshot")
-        .inner_size(1.0, 1.0)
-        .decorations(false)
-        .transparent(false)
-        .always_on_top(true)
-        .resizable(false)
-        .skip_taskbar(true)
-        .visible(false)
-        .build()
-        .map_err(|e| format!("无法初始化截图遮罩窗: {e}"))?;
-
-    // Guard against Alt+F4 or external destruction so overlay_visible & BMP cache never stick
-    let app_handle = app.clone();
-    win.on_window_event(move |event| match event {
-        WindowEvent::CloseRequested { api, .. } => {
-            api.prevent_close();
-            close_overlay_window(&app_handle);
-        }
-        WindowEvent::Destroyed => {
-            if let Some(state) = app_handle.try_state::<AppState>() {
-                state.overlay_session_id.fetch_add(1, Ordering::SeqCst);
-                state.overlay_visible.store(false, Ordering::SeqCst);
-                if let Ok(mut guard) = state.captured_screen.lock() {
-                    *guard = None;
-                }
-            }
-        }
-        _ => {}
-    });
-
-    Ok(win)
-}
-
 pub fn is_point_inside_trigger(app: &AppHandle, x: i32, y: i32) -> bool {
     let Some(state) = app.try_state::<AppState>() else {
         return false;
@@ -315,30 +264,103 @@ pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
 
 pub fn close_overlay_window(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
-        state.overlay_session_id.fetch_add(1, Ordering::SeqCst);
         state.overlay_visible.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = state.captured_screen.lock() {
-            *guard = None;
-        };
     }
-    let app_ui = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(overlay) = app_ui.get_webview_window("overlay") {
-            let _ = overlay.hide();
-            // Destroy overlay WebView2 immediately on close to reclaim ~25-40 MB idle RAM
-            let _ = overlay.destroy();
+    let _ = app.run_on_main_thread(|| {
+        native_overlay::close_on_main_thread();
+    });
+}
+
+/// Destroys the native Win32 screenshot overlay window cleanly on application exit.
+pub fn destroy_overlay_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.overlay_visible.store(false, Ordering::SeqCst);
+    }
+    let _ = app.run_on_main_thread(|| {
+        native_overlay::destroy_on_main_thread();
+    });
+}
+
+pub fn notify_native_overlay_closed(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.overlay_visible.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn dispatch_native_overlay_action(
+    app: AppHandle,
+    captured: CapturedScreen,
+    region: OcrRegion,
+    action: OverlayAction,
+) {
+    notify_native_overlay_closed(&app);
+    tauri::async_runtime::spawn(async move {
+        match action {
+            OverlayAction::Translate => {
+                let _ = run_ocr_on_capture(app, captured, region, false).await;
+            }
+            OverlayAction::CopyText => {
+                let _ = run_ocr_on_capture(app, captured, region, true).await;
+            }
+            OverlayAction::CopyImage => {
+                let app_copy = app.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let (cropped, cw, ch) = captured.crop_bgra8(&region)?;
+                    let st = app_copy.state::<AppState>();
+                    let _guard = ClipboardSuppressGuard::enter(&st.clipboard_suppress_count);
+                    capture::copy_bgra8_to_clipboard(&cropped, cw, ch)?;
+                    st.last_clipboard_seq
+                        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|e| format!("复制截图线程异常: {e}"))
+                .and_then(|r| r);
+
+                if let Err(err) = res {
+                    let app_show = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        show_main_window(&app_show);
+                    });
+                    let _ = app.emit("snaptrans:error", err);
+                }
+            }
+            OverlayAction::SaveImage => {
+                let save_dir = app
+                    .path()
+                    .picture_dir()
+                    .or_else(|_| app.path().desktop_dir())
+                    .or_else(|_| app.path().document_dir())
+                    .map(|p| p.join("SnapTrans"));
+
+                let res = match save_dir {
+                    Ok(dir) => tokio::task::spawn_blocking(move || {
+                        let (cropped, cw, ch) = captured.crop_bgra8(&region)?;
+                        capture::save_bgra8_to_png(&cropped, cw, ch, &dir)
+                    })
+                    .await
+                    .map_err(|e| format!("保存截图线程异常: {e}"))
+                    .and_then(|r| r),
+                    Err(e) => Err(format!("无法获取系统图片目录: {e}")),
+                };
+
+                if let Err(err) = res {
+                    let app_show = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        show_main_window(&app_show);
+                    });
+                    let _ = app.emit("snaptrans:error", err);
+                }
+            }
         }
     });
 }
 
 pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
-    if state.overlay_visible.load(Ordering::SeqCst) {
-        let app_focus = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(overlay) = app_focus.get_webview_window("overlay") {
-                let _ = overlay.set_focus();
-            }
+    if native_overlay::is_active() || state.overlay_visible.load(Ordering::SeqCst) {
+        let _ = app.run_on_main_thread(|| {
+            native_overlay::focus_on_main_thread();
         });
         return Ok(());
     }
@@ -351,6 +373,24 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
         return Ok(());
     }
     let _opening_guard = BoolResetGuard(&state.overlay_opening);
+
+    let (preferred_engine, screenshot_mode) = state
+        .config
+        .lock()
+        .map(|c| (c.ocr_engine.clone(), c.screenshot_mode.clone()))
+        .unwrap_or_default();
+
+    // Background pre-warm RapidOCR while user is drawing the selection box
+    if preferred_engine == OcrEngineKind::RapidOcr
+        && !state.updating.load(Ordering::SeqCst)
+        && state.rapid_ocr.is_installed(&app)
+    {
+        let app_warm = app.clone();
+        tokio::task::spawn_blocking(move || {
+            let st = app_warm.state::<AppState>();
+            st.rapid_ocr.warmup_blocking(&app_warm);
+        });
+    }
 
     // Hide native trigger badge & main window synchronously on main thread before capturing
     state.trigger_hover_paused.store(false, Ordering::SeqCst);
@@ -371,142 +411,33 @@ pub async fn open_screenshot_overlay_async(app: AppHandle) -> Result<(), String>
         let _ = hide_tx.send(hid_any);
     });
     if hide_rx.await.unwrap_or(false) {
-        // Brief pause for DWM composition frame after hiding our own windows
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        // Brief pause (~1 DWM frame) after hiding our own windows
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     let captured = tokio::task::spawn_blocking(capture::capture_virtual_screen)
         .await
         .map_err(|e| format!("截屏任务异常: {e}"))??;
 
-    let bounds = captured.bounds;
-    let session_id = state.overlay_session_id.fetch_add(1, Ordering::SeqCst) + 1;
-    {
-        if let Ok(mut guard) = state.captured_screen.lock() {
-            *guard = Some(captured);
-        };
-    }
+    let options = OverlayOptions {
+        instant_ocr: screenshot_mode == ScreenshotMode::Instant,
+        copy_only: false,
+    };
 
     let app_ui = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let _ = app.run_on_main_thread(move || {
-        let res = (|| -> Result<(), String> {
-            let overlay = ensure_overlay_window(&app_ui)?;
-            #[cfg(target_os = "windows")]
-            {
-                use windows::Win32::Foundation::HWND;
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
-                };
-                if let Ok(raw_hwnd) = overlay.hwnd() {
-                    unsafe {
-                        let _ = SetWindowPos(
-                            HWND(raw_hwnd.0),
-                            HWND_TOPMOST,
-                            bounds.x,
-                            bounds.y,
-                            bounds.width as i32,
-                            bounds.height as i32,
-                            SWP_NOACTIVATE,
-                        );
-                    }
-                } else {
-                    let _ = overlay.set_position(PhysicalPosition::new(bounds.x, bounds.y));
-                    let _ = overlay.set_size(PhysicalSize::new(bounds.width, bounds.height));
-                }
+        let res = native_overlay::show_on_main_thread(&app_ui, captured, options);
+        if res.is_ok() {
+            if let Some(st) = app_ui.try_state::<AppState>() {
+                st.overlay_visible.store(true, Ordering::SeqCst);
             }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = overlay.set_position(PhysicalPosition::new(bounds.x, bounds.y));
-                let _ = overlay.set_size(PhysicalSize::new(bounds.width, bounds.height));
-            }
-
-            let _ = overlay.emit(
-                "overlay:activate",
-                OverlayActivatePayload {
-                    physical_width: bounds.width,
-                    physical_height: bounds.height,
-                },
-            );
-            let _ = session_id;
-            Ok(())
-        })();
+        }
         let _ = tx.send(res);
     });
 
     rx.await.map_err(|_| "打开截图遮罩超时".to_string())??;
     Ok(())
-}
-
-/// Allows `ScreenshotOverlay` to pull active screenshot dimensions on cold mount
-/// in case `overlay:activate` was emitted before its JS event listener registered.
-#[tauri::command]
-pub fn get_overlay_meta(state: State<'_, AppState>) -> Option<OverlayActivatePayload> {
-    state
-        .captured_screen
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.as_ref().map(|s| OverlayActivatePayload {
-                physical_width: s.bounds.width,
-                physical_height: s.bounds.height,
-            })
-        })
-}
-
-/// Called by `ScreenshotOverlay` once the frozen BMP `<img>` has finished painting (`onLoad`),
-/// eliminating the black flash on open.
-#[tauri::command]
-pub fn show_screenshot_overlay(app: AppHandle, state: State<'_, AppState>) {
-    let session = state.overlay_session_id.load(Ordering::SeqCst);
-    let has_capture = state
-        .captured_screen
-        .lock()
-        .map(|g| g.is_some())
-        .unwrap_or(false);
-    if !has_capture {
-        return;
-    }
-    let app_ui = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        // Re-verify session and capture on main thread to avoid showing after close_overlay_window
-        let Some(st) = app_ui.try_state::<AppState>() else {
-            return;
-        };
-        if st.overlay_session_id.load(Ordering::SeqCst) != session {
-            return;
-        }
-        let still_has = st
-            .captured_screen
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false);
-        if !still_has {
-            return;
-        }
-        st.overlay_visible.store(true, Ordering::SeqCst);
-        if let Some(overlay) = app_ui.get_webview_window("overlay") {
-            let _ = overlay.show();
-            let _ = overlay.set_focus();
-        }
-    });
-}
-
-/// Zero-base64, zero-JSON binary IPC endpoint returning raw BMP bytes without holding the mutex during copy.
-#[tauri::command]
-pub async fn get_screenshot_bmp(state: State<'_, AppState>) -> Result<Response, String> {
-    let bmp_arc = state
-        .captured_screen
-        .lock()
-        .map_err(|e| format!("读取截屏图像失败: {e}"))?
-        .as_ref()
-        .map(|s| Arc::clone(&s.bmp))
-        .ok_or_else(|| "截屏图像缓存为空".to_string())?;
-
-    let bytes = tokio::task::spawn_blocking(move || bmp_arc.as_ref().clone())
-        .await
-        .map_err(|e| format!("复制截屏数据失败: {e}"))?;
-    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -735,42 +666,12 @@ pub async fn open_screenshot_overlay(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-pub async fn capture_and_ocr(
+pub async fn run_ocr_on_capture(
     app: AppHandle,
+    captured: CapturedScreen,
     region: OcrRegion,
-    copy_only: Option<bool>,
+    copy_only: bool,
 ) -> Result<String, String> {
-    let captured = {
-        let state = app.state::<AppState>();
-        state.overlay_session_id.fetch_add(1, Ordering::SeqCst);
-        state.overlay_visible.store(false, Ordering::SeqCst);
-        let mut guard = state
-            .captured_screen
-            .lock()
-            .map_err(|e| format!("读取截屏缓存失败: {e}"))?;
-        guard.take()
-    };
-
-    let app_hide = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(overlay) = app_hide.get_webview_window("overlay") {
-            let _ = overlay.hide();
-            // Destroy overlay WebView2 immediately after capture to reclaim ~25-40 MB idle RAM
-            let _ = overlay.destroy();
-        }
-    });
-
-    let Some(captured) = captured else {
-        let err = "截屏缓存已失效，请重新截图".to_string();
-        let app_show = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            show_main_window(&app_show);
-        });
-        let _ = app.emit("snaptrans:error", err.clone());
-        return Err(err);
-    };
-
     // Anchor main window just below the captured selection box
     let anchor = (
         captured.bounds.x + region.x,
@@ -811,7 +712,7 @@ pub async fn capture_and_ocr(
     .map_err(|e| format!("OCR 线程异常: {e}"))
     .and_then(|r| r);
 
-    if copy_only.unwrap_or(false) {
+    if copy_only {
         if let Ok(ref text) = ocr_res {
             if !text.trim().is_empty() {
                 let state = app.state::<AppState>();

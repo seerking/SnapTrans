@@ -5,7 +5,6 @@ import {
   type AppConfig,
   type LocalLlmProgressEvent,
   type LocalLlmStatus,
-  type OcrRegion,
   type ProviderConfig,
   type RapidOcrProgressEvent,
   type RapidOcrStatus,
@@ -97,57 +96,6 @@ export async function closeScreenshotOverlay(): Promise<void> {
     return;
   }
   await invoke("close_screenshot_overlay");
-}
-
-export async function getOverlayMeta(): Promise<{
-  physicalWidth: number;
-  physicalHeight: number;
-} | null> {
-  if (!isTauriRuntime()) return null;
-  return invoke<{ physicalWidth: number; physicalHeight: number } | null>(
-    "get_overlay_meta"
-  );
-}
-
-export async function showScreenshotOverlay(): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await invoke("show_screenshot_overlay");
-}
-
-export async function fetchScreenshotBmpBlobUrl(): Promise<string> {
-  if (!isTauriRuntime()) {
-    return "";
-  }
-  const buffer = await invoke<ArrayBuffer>("get_screenshot_bmp");
-  const blob = new Blob([buffer], { type: "image/bmp" });
-  return URL.createObjectURL(blob);
-}
-
-export async function subscribeOverlayActivate(
-  handler: (payload: { physicalWidth: number; physicalHeight: number }) => void
-): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) return () => {};
-  return listen<{ physicalWidth: number; physicalHeight: number }>(
-    "overlay:activate",
-    (event) => handler(event.payload)
-  );
-}
-
-export async function subscribeOverlayClear(
-  handler: () => void
-): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) return () => {};
-  return listen("overlay:clear", () => handler());
-}
-
-export async function captureAndOcrRegion(
-  region: OcrRegion,
-  copyOnly = false
-): Promise<string> {
-  if (!isTauriRuntime()) {
-    return `[Mock OCR] Region (${region.x}, ${region.y}, ${region.width}x${region.height})`;
-  }
-  return invoke<string>("capture_and_ocr", { region, copyOnly });
 }
 
 export async function setTriggerHoverPaused(paused: boolean): Promise<void> {

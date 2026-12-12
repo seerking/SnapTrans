@@ -422,6 +422,50 @@ export function SettingsPanel() {
               />
             </div>
 
+            {/* Screenshot interaction mode */}
+            <div className="space-y-1.5 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-slate-700 dark:text-slate-200">
+                  截图交互模式（原生极速遮罩 · 支持窗口自动吸附与放大镜）
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    {
+                      id: "adjustable",
+                      label: "微调选区 + 工具条 (推荐)",
+                      desc: "松手可调大小/1px微调，双击或回车翻译，支持复制图/保存",
+                    },
+                    {
+                      id: "instant",
+                      label: "极速直译模式",
+                      desc: "单击选窗或拖拽松手后立即识别翻译，零多余点击",
+                    },
+                  ] as const
+                ).map((item) => {
+                  const active = (config.screenshotMode ?? "adjustable") === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() =>
+                        void safeUpdateConfig({ screenshotMode: item.id })
+                      }
+                      className={`rounded-lg border px-2.5 py-2 text-left transition ${
+                        active
+                          ? "border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300"
+                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                      }`}
+                    >
+                      <div className="text-[11px] font-medium">{item.label}</div>
+                      <div className="mt-0.5 text-[10px] opacity-75">{item.desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* 3-mode selection trigger */}
             <div className="space-y-1.5 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
               <span className="font-medium text-slate-700 dark:text-slate-200">

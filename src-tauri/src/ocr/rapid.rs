@@ -664,6 +664,42 @@ impl RapidOcrManager {
         Ok(st)
     }
 
+    /// Pre-warms the RapidOCR sidecar process in the background while the user draws a selection,
+    /// hiding cold-start latency (~300-600 ms) behind user interaction time.
+    pub fn warmup_blocking(&self, app: &AppHandle) {
+        let Ok(root) = rapid_root_dir(app) else {
+            return;
+        };
+        let Some(exe) = find_rapid_exe(&root) else {
+            return;
+        };
+
+        let mut spawned_now = false;
+        if let Ok(mut guard) = self.process.lock() {
+            let need_spawn = match guard.as_mut() {
+                Some(p) => !matches!(p.child.try_wait(), Ok(None)),
+                None => true,
+            };
+            if need_spawn {
+                if let Some(mut old) = guard.take() {
+                    let _ = old.child.kill();
+                    let _ = old.child.wait();
+                }
+                if let Ok(proc) = spawn_rapid_process(&exe) {
+                    *guard = Some(proc);
+                    self.last_used_ms.store(now_ms(), Ordering::SeqCst);
+                    spawned_now = true;
+                }
+            }
+        }
+
+        if spawned_now {
+            if let Ok(st) = self.status(app) {
+                let _ = app.emit("rapid_ocr:status", st);
+            }
+        }
+    }
+
     /// Blocking recognition call (intended to run inside `spawn_blocking`) with strict timeout.
     pub fn recognize_bgra8_blocking(
         &self,

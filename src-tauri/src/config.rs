@@ -57,6 +57,21 @@ impl Default for OcrEngineKind {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotMode {
+    /// PixPin-style: keep selection for resize/move/toolbar confirm (default)
+    Adjustable,
+    /// Instant OCR: submit immediately upon mouse release
+    Instant,
+}
+
+impl Default for ScreenshotMode {
+    fn default() -> Self {
+        Self::Adjustable
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
@@ -88,6 +103,8 @@ pub struct AppConfig {
     pub mouse_selection_translate: bool,
     #[serde(default)]
     pub selection_mode: SelectionMode,
+    #[serde(default)]
+    pub screenshot_mode: ScreenshotMode,
     #[serde(default)]
     pub ocr_engine: OcrEngineKind,
     #[serde(default)]
@@ -122,6 +139,7 @@ impl Default for AppConfig {
             target_lang: "zh-CN".into(),
             mouse_selection_translate: true,
             selection_mode: SelectionMode::Badge,
+            screenshot_mode: ScreenshotMode::Adjustable,
             ocr_engine: OcrEngineKind::RapidOcr,
             excluded_apps: Vec::new(),
             auto_unwrap_lines: false,
