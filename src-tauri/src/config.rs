@@ -49,6 +49,8 @@ pub enum OcrEngineKind {
     RapidOcr,
     /// Zero-dependency built-in Windows.Media.Ocr
     WindowsOcr,
+    /// Remote HTTP OCR service (e.g. RapidOCR FastAPI)
+    RemoteOcr,
 }
 
 impl Default for OcrEngineKind {
@@ -93,6 +95,10 @@ pub struct ShortcutConfig {
     pub toggle_window: String,
 }
 
+fn default_ocr_remote_url() -> String {
+    "https://ocr.0910.men".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -107,6 +113,10 @@ pub struct AppConfig {
     pub screenshot_mode: ScreenshotMode,
     #[serde(default)]
     pub ocr_engine: OcrEngineKind,
+    #[serde(default = "default_ocr_remote_url")]
+    pub ocr_remote_url: String,
+    #[serde(default)]
+    pub ocr_remote_key: String,
     #[serde(default)]
     pub excluded_apps: Vec<String>,
     #[serde(default)]
@@ -141,6 +151,8 @@ impl Default for AppConfig {
             selection_mode: SelectionMode::Badge,
             screenshot_mode: ScreenshotMode::Adjustable,
             ocr_engine: OcrEngineKind::RapidOcr,
+            ocr_remote_url: default_ocr_remote_url(),
+            ocr_remote_key: String::new(),
             excluded_apps: Vec::new(),
             auto_unwrap_lines: false,
             clipboard_watch: false,
@@ -236,6 +248,15 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
                 }
             }
         }
+        if !cfg.ocr_remote_key.is_empty() {
+            match security::decrypt_secret(&cfg.ocr_remote_key) {
+                Ok(plain) => cfg.ocr_remote_key = plain,
+                Err(_) => {
+                    map.insert("__ocr_remote_key__".into(), cfg.ocr_remote_key.clone());
+                    cfg.ocr_remote_key.clear();
+                }
+            }
+        }
     }
 
     if !cfg.providers.iter().any(|p| p.kind == ProviderKind::LocalHunyuan) {
@@ -267,11 +288,22 @@ pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
                 map.remove(&p.id);
             }
         }
+        if persisted.ocr_remote_key.is_empty() {
+            if let Some(preserved) = map.get("__ocr_remote_key__") {
+                persisted.ocr_remote_key = preserved.clone();
+            }
+        } else {
+            persisted.ocr_remote_key = security::encrypt_secret(&persisted.ocr_remote_key)?;
+            map.remove("__ocr_remote_key__");
+        }
     } else {
         for p in &mut persisted.providers {
             if !p.api_key.is_empty() {
                 p.api_key = security::encrypt_secret(&p.api_key)?;
             }
+        }
+        if !persisted.ocr_remote_key.is_empty() {
+            persisted.ocr_remote_key = security::encrypt_secret(&persisted.ocr_remote_key)?;
         }
     }
 

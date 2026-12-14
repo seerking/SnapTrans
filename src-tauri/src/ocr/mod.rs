@@ -1,4 +1,5 @@
 pub mod rapid;
+pub mod remote;
 
 /// OCR module: primary offline RapidOCR (PP-OCR ONNX) with zero-dependency Windows.Media.Ocr fallback.
 

@@ -77,11 +77,12 @@ export function RapidOcrCard() {
       </div>
 
       {/* Engine selector */}
-      <div className="grid grid-cols-2 gap-1.5">
+      <div className="grid grid-cols-3 gap-1.5">
         {(
           [
-            { id: "rapid_ocr", label: "RapidOCR 高精度 (推荐)" },
-            { id: "windows_ocr", label: "Windows 原生 (零依赖兜底)" },
+            { id: "rapid_ocr", label: "RapidOCR 高精度" },
+            { id: "windows_ocr", label: "Windows 原生" },
+            { id: "remote_ocr", label: "远程 OCR" },
           ] as const
         ).map((item) => (
           <button

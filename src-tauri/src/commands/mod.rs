@@ -678,39 +678,82 @@ pub async fn run_ocr_on_capture(
         captured.bounds.y + region.y + region.height as i32,
     );
 
-    let preferred_engine = app
+    let (preferred_engine, remote_url, remote_key) = app
         .state::<AppState>()
         .config
         .lock()
-        .map(|c| c.ocr_engine.clone())
-        .unwrap_or_default();
-    let app_for_ocr = app.clone();
+        .map(|c| {
+            (
+                c.ocr_engine.clone(),
+                c.ocr_remote_url.clone(),
+                c.ocr_remote_key.clone(),
+            )
+        })
+        .unwrap_or_else(|_| (OcrEngineKind::default(), String::new(), String::new()));
 
-    let ocr_res = tokio::task::spawn_blocking(move || {
-        let (cropped, cw, ch) = captured.crop_bgra8(&region)?;
-        let st = app_for_ocr.state::<AppState>();
+    let crop_res = tokio::task::spawn_blocking(move || captured.crop_bgra8(&region))
+        .await
+        .map_err(|e| format!("裁剪线程异常: {e}"))
+        .and_then(|r| r);
 
-        if preferred_engine == OcrEngineKind::RapidOcr
-            && !st.updating.load(Ordering::SeqCst)
-            && st.rapid_ocr.is_installed(&app_for_ocr)
-        {
-            match st
-                .rapid_ocr
-                .recognize_bgra8_blocking(&app_for_ocr, &cropped, cw, ch)
-            {
-                Ok(text) => return Ok(text),
-                Err(_) => {
-                    // Seamless fallback to built-in Windows OCR if RapidOCR fails
-                    return ocr::recognize_windows_bgra8(&cropped, cw, ch);
+    let ocr_res = match crop_res {
+        Err(e) => Err(e),
+        Ok((cropped, cw, ch)) => {
+            if preferred_engine == OcrEngineKind::RemoteOcr {
+                match ocr::remote::recognize_bgra8(&remote_url, &remote_key, &cropped, cw, ch).await
+                {
+                    Ok(text) => Ok(text),
+                    Err(err) => {
+                        eprintln!("Remote OCR failed, falling back to local OCR: {err}");
+                        let app_for_ocr = app.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let st = app_for_ocr.state::<AppState>();
+                            if !st.updating.load(Ordering::SeqCst)
+                                && st.rapid_ocr.is_installed(&app_for_ocr)
+                            {
+                                if let Ok(text) = st
+                                    .rapid_ocr
+                                    .recognize_bgra8_blocking(&app_for_ocr, &cropped, cw, ch)
+                                {
+                                    return Ok(text);
+                                }
+                            }
+                            ocr::recognize_windows_bgra8(&cropped, cw, ch)
+                        })
+                        .await
+                        .map_err(|e| format!("OCR 线程异常: {e}"))
+                        .and_then(|r| r)
+                    }
                 }
+            } else {
+                let app_for_ocr = app.clone();
+                tokio::task::spawn_blocking(move || {
+                    let st = app_for_ocr.state::<AppState>();
+
+                    if preferred_engine == OcrEngineKind::RapidOcr
+                        && !st.updating.load(Ordering::SeqCst)
+                        && st.rapid_ocr.is_installed(&app_for_ocr)
+                    {
+                        match st
+                            .rapid_ocr
+                            .recognize_bgra8_blocking(&app_for_ocr, &cropped, cw, ch)
+                        {
+                            Ok(text) => return Ok(text),
+                            Err(_) => {
+                                // Seamless fallback to built-in Windows OCR if RapidOCR fails
+                                return ocr::recognize_windows_bgra8(&cropped, cw, ch);
+                            }
+                        }
+                    }
+
+                    ocr::recognize_windows_bgra8(&cropped, cw, ch)
+                })
+                .await
+                .map_err(|e| format!("OCR 线程异常: {e}"))
+                .and_then(|r| r)
             }
         }
-
-        ocr::recognize_windows_bgra8(&cropped, cw, ch)
-    })
-    .await
-    .map_err(|e| format!("OCR 线程异常: {e}"))
-    .and_then(|r| r);
+    };
 
     if copy_only {
         if let Ok(ref text) = ocr_res {
@@ -1000,4 +1043,9 @@ pub async fn delete_rapid_ocr(app: AppHandle) -> Result<RapidOcrStatus, String> 
     tokio::task::spawn_blocking(move || app.state::<AppState>().rapid_ocr.delete(&app))
         .await
         .map_err(|e| format!("删除 RapidOCR 异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn test_remote_ocr(base_url: String, api_key: String) -> Result<String, String> {
+    ocr::remote::test_connection(&base_url, &api_key).await
 }

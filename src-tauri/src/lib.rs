@@ -249,6 +249,7 @@ pub fn run() {
             commands::install_rapid_ocr,
             commands::stop_rapid_ocr,
             commands::delete_rapid_ocr,
+            commands::test_remote_ocr,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SnapTrans");

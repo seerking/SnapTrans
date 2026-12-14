@@ -244,7 +244,7 @@ fn downscale_bgra8_if_needed(bgra: &[u8], w: u32, h: u32) -> (std::borrow::Cow<'
     (std::borrow::Cow::Owned(dst), nw, nh)
 }
 
-fn encode_bgra8_as_bmp_base64(bgra: &[u8], w: u32, h: u32) -> String {
+pub(crate) fn encode_bgra8_as_bmp_base64(bgra: &[u8], w: u32, h: u32) -> String {
     let (pixels, pw, ph) = downscale_bgra8_if_needed(bgra, w, h);
     let pixel_bytes = pixels.len() as u32;
     let file_size = 54u32.saturating_add(pixel_bytes);

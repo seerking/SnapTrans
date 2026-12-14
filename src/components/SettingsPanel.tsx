@@ -24,6 +24,7 @@ import { formatMb } from "../utils/format";
 import { ShortcutRecorder } from "./ShortcutRecorder";
 import { LocalHunyuanCard } from "./LocalHunyuanCard";
 import { RapidOcrCard } from "./RapidOcrCard";
+import { RemoteOcrCard } from "./RemoteOcrCard";
 
 const LLM_PRESETS = [
   {
@@ -299,6 +300,7 @@ export function SettingsPanel() {
 
         <div className={activeTab === "offline" ? "space-y-3.5" : "hidden"}>
           <RapidOcrCard />
+          <RemoteOcrCard />
           <LocalHunyuanCard />
 
           <section className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
@@ -308,7 +310,7 @@ export function SettingsPanel() {
                   在线更新
                 </h2>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  当前版本：v{updateInfo?.currentVersion ?? "0.7.3"}
+                  当前版本：v{updateInfo?.currentVersion ?? "0.7.4"}
                   {updateInfo && !updateInfo.hasUpdate && "（已是最新）"}
                 </p>
               </div>
