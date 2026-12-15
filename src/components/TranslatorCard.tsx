@@ -16,6 +16,7 @@ import {
   PinOff,
   RotateCcw,
   Search,
+  SendHorizontal,
   Settings,
   Sparkles,
   Square,
@@ -25,6 +26,13 @@ import {
   WrapText,
   X,
 } from "lucide-react";
+
+const REFINE_PRESETS = [
+  { label: "更口语", prompt: "改得更自然口语化，保留原意" },
+  { label: "更正式", prompt: "改得更正式、专业且书面化" },
+  { label: "精简要点", prompt: "提炼核心要点，表达更简洁" },
+  { label: "解释术语", prompt: "保留译文，并用简短要点解释其中的专业术语或难词" },
+] as const;
 import { useAppStore } from "../store/useAppStore";
 import { LANGUAGES } from "../types/translator";
 import {
@@ -79,6 +87,7 @@ export function TranslatorCard() {
     swapLanguages,
     setActiveProvider,
     translate,
+    refineTranslation,
     stopTranslation,
     setErrorMessage,
     clear,
@@ -109,6 +118,7 @@ export function TranslatorCard() {
       swapLanguages: s.swapLanguages,
       setActiveProvider: s.setActiveProvider,
       translate: s.translate,
+      refineTranslation: s.refineTranslation,
       stopTranslation: s.stopTranslation,
       setErrorMessage: s.setErrorMessage,
       clear: s.clear,
@@ -124,6 +134,7 @@ export function TranslatorCard() {
     null
   );
   const [historyQuery, setHistoryQuery] = useState("");
+  const [refineInput, setRefineInput] = useState("");
 
   const activeUtterRef = useRef<SpeechSynthesisUtterance | null>(null);
   const copiedTargetTimerRef = useRef<number | null>(null);
@@ -200,6 +211,7 @@ export function TranslatorCard() {
     Boolean(activeProvider) &&
     activeProvider?.kind !== "local_hunyuan" &&
     !activeProvider?.apiKey.trim() &&
+    !activeProvider?.hasApiKey &&
     !isLocalProviderUrl(activeProvider?.baseUrl ?? "");
 
   const handleSpeak = (
@@ -779,6 +791,57 @@ export function TranslatorCard() {
               </div>
             )}
           </div>
+
+          {translatedText &&
+            !isTranslating &&
+            !errorMessage &&
+            activeProvider?.kind !== "deepl" && (
+              <div className="mt-2 shrink-0 space-y-1.5 border-t border-sky-200/60 pt-2 dark:border-sky-900/50">
+                <div className="flex flex-wrap items-center gap-1">
+                  {REFINE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => void refineTranslation(preset.prompt)}
+                      className="rounded-md border border-sky-200/80 bg-white/80 px-2 py-0.5 text-[11px] text-slate-600 transition hover:border-sky-400 hover:bg-sky-50 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:border-sky-500/70 dark:hover:text-sky-300"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={refineInput}
+                    onChange={(e) => setRefineInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && refineInput.trim()) {
+                        e.preventDefault();
+                        const inst = refineInput.trim();
+                        setRefineInput("");
+                        void refineTranslation(inst);
+                      }
+                    }}
+                    placeholder="译后追问或精调（如：改成邮件语气、补充例句）..."
+                    className="min-w-0 flex-1 rounded-lg border border-slate-200/90 bg-white/90 px-2.5 py-1 text-[11px] text-slate-700 placeholder-slate-400 outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-200 dark:placeholder-slate-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={!refineInput.trim()}
+                    onClick={() => {
+                      const inst = refineInput.trim();
+                      if (!inst) return;
+                      setRefineInput("");
+                      void refineTranslation(inst);
+                    }}
+                    title="发送精调指令"
+                    className="inline-flex shrink-0 items-center justify-center rounded-lg bg-sky-500 p-1.5 text-white transition hover:bg-sky-600 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <SendHorizontal className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
         </section>
       </main>
     </div>

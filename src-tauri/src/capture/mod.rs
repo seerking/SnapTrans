@@ -1,3 +1,6 @@
+pub mod clipboard;
+pub mod uia;
+
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::BufWriter;

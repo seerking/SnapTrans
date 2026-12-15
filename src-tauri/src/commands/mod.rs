@@ -7,7 +7,9 @@ use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 use crate::capture::{self, CapturedScreen, OcrRegion};
-use crate::config::{self, AppConfig, OcrEngineKind, ProviderConfig, ScreenshotMode, SelectionMode};
+use crate::config::{
+    self, AppConfig, OcrEngineKind, ProviderConfig, ScreenshotMode, SelectionMode, ThemeMode,
+};
 use crate::local_llm::{LocalLlmManager, LocalLlmStatus};
 use crate::mouse_hook;
 use crate::native_overlay::{self, OverlayAction, OverlayOptions};
@@ -445,7 +447,7 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     state
         .config
         .lock()
-        .map(|cfg| cfg.clone())
+        .map(|cfg| config::sanitize_for_frontend(&cfg))
         .map_err(|e| format!("读取配置锁失败: {e}"))
 }
 
@@ -453,13 +455,15 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 pub fn save_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    config: AppConfig,
+    mut config: AppConfig,
 ) -> Result<(), String> {
     let (prev_shortcuts, prev_autostart, prev_clip_watch) = {
         let guard = state
             .config
             .lock()
             .map_err(|e| format!("读取配置锁失败: {e}"))?;
+        // Preserve stored plaintext secrets when frontend sends sanitized empty strings with has_*_key=true
+        config::merge_secrets_from_stored(&mut config, &guard);
         (
             guard.shortcuts.clone(),
             guard.launch_at_startup,
@@ -505,6 +509,8 @@ pub fn save_config(
         config.mouse_selection_translate && config.selection_mode == SelectionMode::Badge;
     let next_clip_watch = config.clipboard_watch;
 
+    let next_theme = config.theme_mode.clone();
+
     {
         let mut guard = state
             .config
@@ -513,6 +519,7 @@ pub fn save_config(
         *guard = config;
     }
 
+    apply_window_theme(&app, &next_theme);
     mouse_hook::set_mouse_hook_enabled(app.clone(), hook_enabled);
     tray::sync_selection_menu_label(&app, hook_enabled);
     if !badge_enabled {
@@ -523,6 +530,20 @@ pub fn save_config(
     }
 
     Ok(())
+}
+
+pub fn apply_window_theme(app: &AppHandle, mode: &ThemeMode) {
+    let target = match mode {
+        ThemeMode::System => None,
+        ThemeMode::Light => Some(tauri::Theme::Light),
+        ThemeMode::Dark => Some(tauri::Theme::Dark),
+    };
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_ui.get_webview_window("main") {
+            let _ = window.set_theme(target);
+        }
+    });
 }
 
 #[tauri::command]
@@ -600,7 +621,15 @@ pub async fn paste_text_to_active_window(
         return Ok(());
     }
     let _guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
-    let previous_text = app.clipboard().read_text().ok();
+    let previous_snapshot = tokio::task::spawn_blocking(capture::clipboard::snapshot)
+        .await
+        .unwrap_or_default();
+    let previous_text = if previous_snapshot.is_empty() {
+        app.clipboard().read_text().ok()
+    } else {
+        None
+    };
+
     app.clipboard()
         .write_text(text)
         .map_err(|e| format!("写入剪贴板失败: {e}"))?;
@@ -636,14 +665,17 @@ pub async fn paste_text_to_active_window(
         return Err(format!("{err}，译文已复制到剪贴板，请手动 Ctrl+V 粘贴"));
     }
 
-    // Restore original clipboard text after target app processes Ctrl+V
-    if let Some(prev) = previous_text {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+    // Restore original clipboard (all formats including images/HTML/files) after target app processes Ctrl+V
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    if !previous_snapshot.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || capture::clipboard::restore(&previous_snapshot))
+            .await;
+    } else if let Some(prev) = previous_text {
         let _ = app.clipboard().write_text(prev);
-        state
-            .last_clipboard_seq
-            .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
     }
+    state
+        .last_clipboard_seq
+        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
 
     Ok(())
 }
@@ -813,7 +845,40 @@ pub async fn capture_selection_text_inner(
         let _ = tokio::task::spawn_blocking(|| capture::wait_for_modifiers_release(200)).await;
     }
 
-    let previous_text = app.clipboard().read_text().ok();
+    // Fast path: try Windows UI Automation first (zero clipboard mutation, detects password boxes).
+    let uia_res = tokio::task::spawn_blocking(|| {
+        capture::uia::read_selection(Duration::from_millis(300))
+    })
+    .await
+    .unwrap_or(capture::uia::UiaReadResult::Unavailable);
+
+    match uia_res {
+        capture::uia::UiaReadResult::PasswordBlocked => {
+            if from_mouse_hook {
+                return Ok(String::new());
+            }
+            return Err("出于安全保护，不读取密码框内容".to_string());
+        }
+        capture::uia::UiaReadResult::Text(selected) => {
+            let app_show = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_main_window_at(&app_show, anchor);
+            });
+            let _ = app.emit("snaptrans:incoming-text", selected.clone());
+            return Ok(selected);
+        }
+        capture::uia::UiaReadResult::Unavailable => {}
+    }
+
+    // Fallback: snapshot all clipboard formats, inject Ctrl+C, read text, and restore full snapshot.
+    let previous_snapshot = tokio::task::spawn_blocking(capture::clipboard::snapshot)
+        .await
+        .unwrap_or_default();
+    let previous_text = if previous_snapshot.is_empty() {
+        app.clipboard().read_text().ok()
+    } else {
+        None
+    };
     let seq_before = capture::get_clipboard_sequence_number();
 
     let copy_res = tokio::task::spawn_blocking(capture::simulate_copy_shortcut).await;
@@ -850,7 +915,11 @@ pub async fn capture_selection_text_inner(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    if let Some(prev) = previous_text {
+    if !previous_snapshot.is_empty() {
+        let _ =
+            tokio::task::spawn_blocking(move || capture::clipboard::restore(&previous_snapshot))
+                .await;
+    } else if let Some(prev) = previous_text {
         let _ = app.clipboard().write_text(prev);
     }
 
@@ -934,6 +1003,59 @@ pub async fn translate_text_stream(
 }
 
 #[tauri::command]
+pub async fn refine_translation_stream(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request_id: String,
+    source_text: String,
+    previous_result: String,
+    instruction: String,
+    target_lang: String,
+    provider_id: String,
+) -> Result<(), String> {
+    if instruction.trim().is_empty() {
+        return Err("请输入精调或追问指令".into());
+    }
+    let provider = {
+        let guard = state
+            .config
+            .lock()
+            .map_err(|e| format!("读取配置锁失败: {e}"))?;
+        guard
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .cloned()
+            .ok_or_else(|| format!("未找到翻译引擎: {provider_id}"))?
+    };
+
+    let mut guard = state
+        .active_translation
+        .lock()
+        .map_err(|e| format!("翻译任务锁异常: {e}"))?;
+    if let Some((_, old_handle)) = guard.take() {
+        old_handle.abort();
+    }
+
+    let req_id_clone = request_id.clone();
+    let join_handle = tokio::spawn(async move {
+        providers::refine_stream(
+            app,
+            provider,
+            req_id_clone,
+            source_text,
+            previous_result,
+            instruction,
+            target_lang,
+        )
+        .await;
+    });
+    *guard = Some((request_id, join_handle.abort_handle()));
+
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
     updater::check_for_update(&app).await
 }
@@ -1007,7 +1129,17 @@ pub async fn trigger_selection_from_badge(app: AppHandle) -> Result<String, Stri
 }
 
 #[tauri::command]
-pub async fn test_provider_connection(provider: ProviderConfig) -> Result<String, String> {
+pub async fn test_provider_connection(
+    state: State<'_, AppState>,
+    mut provider: ProviderConfig,
+) -> Result<String, String> {
+    if provider.api_key.trim().is_empty() && provider.has_api_key {
+        if let Ok(guard) = state.config.lock() {
+            if let Some(stored) = guard.providers.iter().find(|p| p.id == provider.id) {
+                provider.api_key = stored.api_key.clone();
+            }
+        }
+    }
     providers::test_connection(&provider).await
 }
 
@@ -1046,6 +1178,17 @@ pub async fn delete_rapid_ocr(app: AppHandle) -> Result<RapidOcrStatus, String> 
 }
 
 #[tauri::command]
-pub async fn test_remote_ocr(base_url: String, api_key: String) -> Result<String, String> {
+pub async fn test_remote_ocr(
+    state: State<'_, AppState>,
+    base_url: String,
+    mut api_key: String,
+) -> Result<String, String> {
+    if api_key.trim().is_empty() {
+        if let Ok(guard) = state.config.lock() {
+            if !guard.ocr_remote_key.trim().is_empty() {
+                api_key = guard.ocr_remote_key.clone();
+            }
+        }
+    }
     ocr::remote::test_connection(&base_url, &api_key).await
 }

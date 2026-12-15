@@ -2,6 +2,7 @@ export type ProviderKind = "openai_compatible" | "deepl" | "local_hunyuan";
 export type SelectionMode = "badge" | "auto" | "shortcut_only";
 export type ScreenshotMode = "adjustable" | "instant";
 export type OcrEngineKind = "rapid_ocr" | "windows_ocr" | "remote_ocr";
+export type ThemeMode = "system" | "light" | "dark";
 export type SettingsTab = "offline" | "shortcuts" | "providers";
 
 export interface ProviderConfig {
@@ -11,6 +12,7 @@ export interface ProviderConfig {
   enabled: boolean;
   baseUrl: string;
   apiKey: string;
+  hasApiKey?: boolean;
   model: string;
   systemPrompt?: string;
 }
@@ -31,6 +33,8 @@ export interface AppConfig {
   ocrEngine: OcrEngineKind;
   ocrRemoteUrl?: string;
   ocrRemoteKey?: string;
+  hasOcrRemoteKey?: boolean;
+  themeMode?: ThemeMode;
   excludedApps: string[];
   autoUnwrapLines: boolean;
   clipboardWatch: boolean;
@@ -133,6 +137,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   ocrEngine: "rapid_ocr",
   ocrRemoteUrl: "https://ocr.0910.men",
   ocrRemoteKey: "",
+  hasOcrRemoteKey: false,
+  themeMode: "system",
   excludedApps: [],
   autoUnwrapLines: false,
   clipboardWatch: false,

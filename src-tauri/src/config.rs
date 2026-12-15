@@ -74,6 +74,20 @@ impl Default for ScreenshotMode {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::System
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
@@ -83,6 +97,8 @@ pub struct ProviderConfig {
     pub enabled: bool,
     pub base_url: String,
     pub api_key: String,
+    #[serde(default)]
+    pub has_api_key: bool,
     pub model: String,
     pub system_prompt: Option<String>,
 }
@@ -118,6 +134,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub ocr_remote_key: String,
     #[serde(default)]
+    pub has_ocr_remote_key: bool,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    #[serde(default)]
     pub excluded_apps: Vec<String>,
     #[serde(default)]
     pub auto_unwrap_lines: bool,
@@ -136,6 +156,7 @@ pub fn default_hunyuan_provider() -> ProviderConfig {
         enabled: true,
         base_url: "local://hunyuan".into(),
         api_key: String::new(),
+        has_api_key: false,
         model: "HY-MT1.5-1.8B-Q4_K_M".into(),
         system_prompt: None,
     }
@@ -153,6 +174,8 @@ impl Default for AppConfig {
             ocr_engine: OcrEngineKind::RapidOcr,
             ocr_remote_url: default_ocr_remote_url(),
             ocr_remote_key: String::new(),
+            has_ocr_remote_key: false,
+            theme_mode: ThemeMode::System,
             excluded_apps: Vec::new(),
             auto_unwrap_lines: false,
             clipboard_watch: false,
@@ -172,6 +195,7 @@ impl Default for AppConfig {
                     enabled: true,
                     base_url: "https://api.openai.com/v1".into(),
                     api_key: String::new(),
+                    has_api_key: false,
                     model: "gpt-4o-mini".into(),
                     system_prompt: Some(
                         "You are SnapTrans, a precise and natural translator. Translate the user's text directly into the target language without extra explanation.".into(),
@@ -184,6 +208,7 @@ impl Default for AppConfig {
                     enabled: true,
                     base_url: "http://127.0.0.1:11434/v1".into(),
                     api_key: "ollama".into(),
+                    has_api_key: true,
                     model: "qwen2.5:7b".into(),
                     system_prompt: Some(
                         "Translate the user's text accurately and naturally into the target language. Output only the translation.".into(),
@@ -196,11 +221,43 @@ impl Default for AppConfig {
                     enabled: true,
                     base_url: "https://api-free.deepl.com/v2/translate".into(),
                     api_key: String::new(),
+                    has_api_key: false,
                     model: "default".into(),
                     system_prompt: None,
                 },
             ],
         }
+    }
+}
+
+/// Returns a copy of `cfg` safe to send over IPC to the WebView: plaintext API keys are stripped
+/// and replaced with `has_api_key` / `has_ocr_remote_key` booleans.
+pub fn sanitize_for_frontend(cfg: &AppConfig) -> AppConfig {
+    let mut out = cfg.clone();
+    out.has_ocr_remote_key = !out.ocr_remote_key.trim().is_empty();
+    out.ocr_remote_key.clear();
+    for p in &mut out.providers {
+        p.has_api_key = !p.api_key.trim().is_empty();
+        p.api_key.clear();
+    }
+    out
+}
+
+/// Merges stored plaintext secrets into an incoming frontend `AppConfig` when the frontend left
+/// `api_key` / `ocr_remote_key` empty while keeping `has_api_key` / `has_ocr_remote_key` true.
+pub fn merge_secrets_from_stored(incoming: &mut AppConfig, stored: &AppConfig) {
+    if incoming.ocr_remote_key.trim().is_empty() && incoming.has_ocr_remote_key {
+        incoming.ocr_remote_key = stored.ocr_remote_key.clone();
+    }
+    incoming.has_ocr_remote_key = !incoming.ocr_remote_key.trim().is_empty();
+
+    for p in &mut incoming.providers {
+        if p.api_key.trim().is_empty() && p.has_api_key {
+            if let Some(prev) = stored.providers.iter().find(|s| s.id == p.id) {
+                p.api_key = prev.api_key.clone();
+            }
+        }
+        p.has_api_key = !p.api_key.trim().is_empty();
     }
 }
 
@@ -261,6 +318,11 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
 
     if !cfg.providers.iter().any(|p| p.kind == ProviderKind::LocalHunyuan) {
         cfg.providers.insert(0, default_hunyuan_provider());
+    }
+
+    cfg.has_ocr_remote_key = !cfg.ocr_remote_key.trim().is_empty();
+    for p in &mut cfg.providers {
+        p.has_api_key = !p.api_key.trim().is_empty();
     }
 
     cfg

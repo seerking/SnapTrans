@@ -107,8 +107,8 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
       hasUpdate: false,
-      currentVersion: "0.7.4",
-      latestVersion: "0.7.4",
+      currentVersion: "0.7.5",
+      latestVersion: "0.7.5",
       releaseNotes: "当前为浏览器预览模式",
       releaseUrl: "https://github.com/seerking/SnapTrans/releases",
     };
@@ -152,6 +152,41 @@ export async function requestTranslation(params: {
     requestId: params.requestId,
     text: params.text,
     sourceLang: params.sourceLang,
+    targetLang: params.targetLang,
+    providerId: params.providerId,
+  });
+}
+
+export async function requestRefinement(params: {
+  requestId: string;
+  sourceText: string;
+  previousResult: string;
+  instruction: string;
+  targetLang: string;
+  providerId: string;
+}): Promise<void> {
+  if (!isTauriRuntime()) {
+    const demoText = `【精调预览：${params.instruction}】\n${params.previousResult}`;
+    let i = 0;
+    const timer = window.setInterval(() => {
+      i += 4;
+      const delta = demoText.slice(i - 4, i);
+      const done = i >= demoText.length;
+      window.dispatchEvent(
+        new CustomEvent<TranslateChunkEvent>("snaptrans:chunk", {
+          detail: { requestId: params.requestId, delta, done },
+        })
+      );
+      if (done) window.clearInterval(timer);
+    }, 35);
+    return;
+  }
+
+  await invoke("refine_translation_stream", {
+    requestId: params.requestId,
+    sourceText: params.sourceText,
+    previousResult: params.previousResult,
+    instruction: params.instruction,
     targetLang: params.targetLang,
     providerId: params.providerId,
   });

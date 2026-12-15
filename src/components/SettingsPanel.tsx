@@ -310,7 +310,7 @@ export function SettingsPanel() {
                   在线更新
                 </h2>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  当前版本：v{updateInfo?.currentVersion ?? "0.7.4"}
+                  当前版本：v{updateInfo?.currentVersion ?? "0.7.5"}
                   {updateInfo && !updateInfo.hasUpdate && "（已是最新）"}
                 </p>
               </div>
@@ -521,6 +521,39 @@ export function SettingsPanel() {
               </div>
             </div>
 
+            <div className="space-y-1.5 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  界面外观主题
+                </span>
+                <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900">
+                  {(
+                    [
+                      { id: "system", label: "跟随系统" },
+                      { id: "light", label: "浅色" },
+                      { id: "dark", label: "深色" },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (config.themeMode ?? "system") === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => void safeUpdateConfig({ themeMode: opt.id })}
+                        className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium transition ${
+                          active
+                            ? "bg-sky-500 text-white shadow-xs"
+                            : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
             <div className="space-y-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
               <label className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
                 <input
@@ -683,7 +716,23 @@ export function SettingsPanel() {
 
                 <div className="grid grid-cols-2 gap-2">
                   <label className="space-y-1">
-                    <span className="text-slate-500">API Key</span>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-slate-500">API Key</span>
+                      {draft.hasApiKey && !draft.apiKey && (
+                        <span className="inline-flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400">
+                          已加密保存
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraft({ ...draft, apiKey: "", hasApiKey: false })
+                            }
+                            className="text-slate-400 underline hover:text-rose-500"
+                          >
+                            清除
+                          </button>
+                        </span>
+                      )}
+                    </div>
                     <div className="relative flex items-center">
                       <input
                         type={showApiKey ? "text" : "password"}
@@ -691,7 +740,11 @@ export function SettingsPanel() {
                         onChange={(e) =>
                           setDraft({ ...draft, apiKey: e.target.value })
                         }
-                        placeholder="sk-... (本地模型可留空)"
+                        placeholder={
+                          draft.hasApiKey
+                            ? "已加密保存（留空保持不变）"
+                            : "sk-... (本地模型可留空)"
+                        }
                         className="w-full rounded-lg border border-slate-200 bg-transparent py-1.5 pr-7 pl-2.5 font-mono text-[11px] outline-none focus:border-sky-400 dark:border-slate-700"
                       />
                       <button

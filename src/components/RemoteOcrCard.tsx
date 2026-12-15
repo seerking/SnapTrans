@@ -5,17 +5,17 @@ import { Cloud, Loader2 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 
 export function RemoteOcrCard() {
-  const { ocrEngine, ocrRemoteUrl, ocrRemoteKey, updateConfig } = useAppStore(
+  const { ocrEngine, ocrRemoteUrl, hasOcrRemoteKey, updateConfig } = useAppStore(
     useShallow((s) => ({
       ocrEngine: s.config.ocrEngine,
       ocrRemoteUrl: s.config.ocrRemoteUrl ?? "https://ocr.0910.men",
-      ocrRemoteKey: s.config.ocrRemoteKey ?? "",
+      hasOcrRemoteKey: Boolean(s.config.hasOcrRemoteKey),
       updateConfig: s.updateConfig,
     }))
   );
 
   const [urlDraft, setUrlDraft] = useState(ocrRemoteUrl);
-  const [keyDraft, setKeyDraft] = useState(ocrRemoteKey);
+  const [keyDraft, setKeyDraft] = useState("");
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -24,10 +24,6 @@ export function RemoteOcrCard() {
     setUrlDraft(ocrRemoteUrl);
   }, [ocrRemoteUrl]);
 
-  useEffect(() => {
-    setKeyDraft(ocrRemoteKey);
-  }, [ocrRemoteKey]);
-
   if (ocrEngine !== "remote_ocr") {
     return null;
   }
@@ -35,9 +31,28 @@ export function RemoteOcrCard() {
   const handleSave = async () => {
     setSaving(true);
     try {
+      const trimmedKey = keyDraft.trim();
       await updateConfig({
         ocrRemoteUrl: urlDraft.trim() || "https://ocr.0910.men",
-        ocrRemoteKey: keyDraft.trim(),
+        ocrRemoteKey: trimmedKey,
+        hasOcrRemoteKey: Boolean(trimmedKey) || hasOcrRemoteKey,
+      });
+      if (trimmedKey) {
+        setKeyDraft("");
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleClearKey = async () => {
+    setSaving(true);
+    try {
+      setKeyDraft("");
+      await updateConfig({
+        ocrRemoteUrl: urlDraft.trim() || "https://ocr.0910.men",
+        ocrRemoteKey: "",
+        hasOcrRemoteKey: false,
       });
     } finally {
       setSaving(false);
@@ -50,7 +65,14 @@ export function RemoteOcrCard() {
     try {
       const url = urlDraft.trim() || "https://ocr.0910.men";
       const key = keyDraft.trim();
-      await updateConfig({ ocrRemoteUrl: url, ocrRemoteKey: key });
+      await updateConfig({
+        ocrRemoteUrl: url,
+        ocrRemoteKey: key,
+        hasOcrRemoteKey: Boolean(key) || hasOcrRemoteKey,
+      });
+      if (key) {
+        setKeyDraft("");
+      }
       const res = await invoke<string>("test_remote_ocr", {
         baseUrl: url,
         apiKey: key,
@@ -95,15 +117,33 @@ export function RemoteOcrCard() {
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-            API Token
-          </span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+              API Token
+            </span>
+            {hasOcrRemoteKey && !keyDraft && (
+              <span className="inline-flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400">
+                已加密保存
+                <button
+                  type="button"
+                  onClick={() => void handleClearKey()}
+                  className="text-slate-400 underline hover:text-rose-500"
+                >
+                  清除
+                </button>
+              </span>
+            )}
+          </div>
           <input
             type="password"
             value={keyDraft}
             onChange={(e) => setKeyDraft(e.target.value)}
             onBlur={() => void handleSave()}
-            placeholder="输入 Bearer Token（落盘自动 DPAPI 加密）"
+            placeholder={
+              hasOcrRemoteKey
+                ? "已加密保存（留空保持不变，输入新 Token 将覆盖）"
+                : "输入 Bearer Token（落盘自动 DPAPI 加密）"
+            }
             className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           />
         </label>

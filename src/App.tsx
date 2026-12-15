@@ -18,6 +18,28 @@ import {
 
 export default function App() {
   const activeView = useAppStore((s) => s.activeView);
+  const themeMode = useAppStore((s) => s.config.themeMode ?? "system");
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const mq =
+      typeof window !== "undefined" && window.matchMedia
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+
+    const applyTheme = () => {
+      const isDark =
+        themeMode === "dark" || (themeMode === "system" && Boolean(mq?.matches));
+      root.classList.toggle("dark", isDark);
+      root.style.colorScheme = isDark ? "dark" : "light";
+    };
+
+    applyTheme();
+    if (themeMode === "system" && mq) {
+      mq.addEventListener("change", applyTheme);
+      return () => mq.removeEventListener("change", applyTheme);
+    }
+  }, [themeMode]);
 
   useEffect(() => {
     const store = useAppStore.getState();

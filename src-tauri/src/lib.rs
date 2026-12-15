@@ -145,6 +145,7 @@ pub fn run() {
         .setup(|app| {
             let loaded = config::load_config(app.handle());
             let initial_shortcuts = loaded.shortcuts.clone();
+            let initial_theme = loaded.theme_mode.clone();
             let initial_hook_enabled = loaded.mouse_selection_translate
                 && loaded.selection_mode != SelectionMode::ShortcutOnly;
 
@@ -173,8 +174,10 @@ pub fn run() {
             });
 
             tray::setup_tray(app.handle())?;
+            commands::apply_window_theme(app.handle(), &initial_theme);
 
             let _ = shortcuts::reload_shortcuts(app.handle(), &initial_shortcuts);
+            capture::uia::warm_up();
             spawn_clipboard_watcher(app.handle().clone());
             spawn_idle_watchdog(app.handle().clone());
             mouse_hook::start_mouse_selection_hook(app.handle().clone(), initial_hook_enabled);
@@ -237,6 +240,7 @@ pub fn run() {
             commands::set_trigger_hover_paused,
             commands::cancel_translation,
             commands::translate_text_stream,
+            commands::refine_translation_stream,
             commands::test_provider_connection,
             commands::check_update,
             commands::download_and_install_update,

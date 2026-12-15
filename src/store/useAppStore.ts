@@ -23,6 +23,7 @@ import {
   installLocalHunyuan,
   installRapidOcr,
   loadConfig,
+  requestRefinement,
   requestTranslation,
   saveConfig,
   setAlwaysOnTop,
@@ -161,6 +162,7 @@ interface AppState {
   upsertProvider: (provider: ProviderConfig) => Promise<void>;
   removeProvider: (providerId: string) => Promise<void>;
   translate: (overrideText?: string, fromIncoming?: boolean) => Promise<void>;
+  refineTranslation: (instruction: string) => Promise<void>;
   stopTranslation: () => Promise<void>;
   handleChunkEvent: (event: TranslateChunkEvent) => void;
   setErrorMessage: (message: string | null) => void;
@@ -347,7 +349,14 @@ export const useAppStore = create<AppState>((set, get) => {
       const next = { ...prev, ...partial };
       try {
         await saveConfig(next);
-        set({ config: next });
+        const sanitized: AppConfig = {
+          ...next,
+          hasOcrRemoteKey: Boolean(
+            (next.ocrRemoteKey ?? "").trim() || next.hasOcrRemoteKey
+          ),
+          ocrRemoteKey: "",
+        };
+        set({ config: sanitized });
       } catch (err) {
         set({ config: prev });
         throw err;
@@ -362,7 +371,19 @@ export const useAppStore = create<AppState>((set, get) => {
         : [...prev, provider];
       const next = { ...get().config, providers };
       await saveConfig(next);
-      set({ config: next, errorMessage: null });
+      const sanitizedProviders = providers.map((p) =>
+        p.id === provider.id
+          ? {
+              ...p,
+              hasApiKey: Boolean(p.apiKey.trim() || p.hasApiKey),
+              apiKey: "",
+            }
+          : p
+      );
+      set({
+        config: { ...next, providers: sanitizedProviders },
+        errorMessage: null,
+      });
     },
 
     removeProvider: async (providerId) => {
@@ -434,6 +455,48 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
+    refineTranslation: async (instruction) => {
+      const trimmedInst = instruction.trim();
+      if (!trimmedInst) return;
+      if (!get().configLoaded) {
+        await get().init();
+      }
+      const { sourceText, translatedText, effectiveTargetLang, config } = get();
+      if (!translatedText.trim()) return;
+
+      clearPendingDelta();
+      const requestId = `ref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const resolvedTarget = effectiveTargetLang ?? config.targetLang;
+
+      set({
+        translatedText: "",
+        isTranslating: true,
+        errorMessage: null,
+        activeRequestId: requestId,
+        activeRequestSourceText: sourceText,
+      });
+
+      try {
+        await requestRefinement({
+          requestId,
+          sourceText,
+          previousResult: translatedText,
+          instruction: trimmedInst,
+          targetLang: resolvedTarget,
+          providerId: config.activeProviderId,
+        });
+      } catch (err) {
+        if (get().activeRequestId !== requestId) return;
+        set({
+          translatedText,
+          isTranslating: false,
+          activeRequestId: null,
+          activeRequestSourceText: null,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+
     stopTranslation: async () => {
       clearPendingDelta();
       const reqId = get().activeRequestId;
@@ -462,7 +525,13 @@ export const useAppStore = create<AppState>((set, get) => {
       const flushNow = (extraDelta: string, done: boolean) => {
         set((state) => {
           if (state.activeRequestId !== event.requestId) return state;
-          const nextTranslated = state.translatedText + extraDelta;
+          let nextTranslated = state.translatedText + extraDelta;
+          if (done) {
+            // Strip accidental <result>...</result> wrapper tags echoed by some LLMs
+            nextTranslated = nextTranslated
+              .replace(/^\s*<result>\s*/i, "")
+              .replace(/\s*<\/result>\s*$/i, "");
+          }
           let nextHistory = state.history;
           let nextIndex = state.historyIndex;
 

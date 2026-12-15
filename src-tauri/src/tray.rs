@@ -112,7 +112,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         destroy_trigger_window(app);
                     }
                     let _ = toggle_sel_for_cb.set_text(selection_menu_label(hook_on));
-                    let _ = app.emit_to("main", "config:updated", next_cfg);
+                    let _ = app.emit_to(
+                        "main",
+                        "config:updated",
+                        config::sanitize_for_frontend(&next_cfg),
+                    );
                 }
             }
             "settings" => {
