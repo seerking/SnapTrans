@@ -8,7 +8,8 @@ use tokio::task::AbortHandle;
 
 use crate::capture::{self, CapturedScreen, OcrRegion};
 use crate::config::{
-    self, AppConfig, OcrEngineKind, ProviderConfig, ScreenshotMode, SelectionMode, ThemeMode,
+    self, AppConfig, OcrEngineKind, ProviderConfig, QuickAction, ScreenshotMode, SelectionMode,
+    ThemeMode,
 };
 use crate::local_llm::{LocalLlmManager, LocalLlmStatus};
 use crate::mouse_hook;
@@ -37,6 +38,11 @@ pub struct AppState {
     pub trigger_visible: AtomicBool,
     pub trigger_hover_paused: AtomicBool,
     pub trigger_rect: Mutex<(i32, i32, i32, i32)>,
+    pub radial_anchor: Mutex<Option<(i32, i32)>>,
+    pub radial_generation: AtomicU64,
+    pub radial_visible: AtomicBool,
+    pub radial_hover_paused: AtomicBool,
+    pub radial_rect: Mutex<(i32, i32, i32, i32)>,
     pub overlay_visible: AtomicBool,
     pub overlay_opening: AtomicBool,
     pub shortcuts_suspended: AtomicBool,
@@ -172,6 +178,12 @@ pub fn is_point_inside_trigger(app: &AppHandle, x: i32, y: i32) -> bool {
     x >= left && x <= right && y >= top && y <= bottom
 }
 
+fn sync_floating_hook_flag(state: &AppState) {
+    let any = state.trigger_visible.load(Ordering::Relaxed)
+        || state.radial_visible.load(Ordering::Relaxed);
+    mouse_hook::set_trigger_visible_flag(any);
+}
+
 pub fn hide_trigger_badge(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
@@ -180,7 +192,7 @@ pub fn hide_trigger_badge(app: &AppHandle) {
     if !state.trigger_visible.swap(false, Ordering::SeqCst) {
         return;
     }
-    mouse_hook::set_trigger_visible_flag(false);
+    sync_floating_hook_flag(&state);
     let _ = app.run_on_main_thread(|| {
         crate::native_trigger::hide_on_main_thread();
     });
@@ -191,8 +203,8 @@ pub fn destroy_trigger_window(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.trigger_visible.store(false, Ordering::SeqCst);
         state.trigger_hover_paused.store(false, Ordering::SeqCst);
+        sync_floating_hook_flag(&state);
     }
-    mouse_hook::set_trigger_visible_flag(false);
     let _ = app.run_on_main_thread(|| {
         crate::native_trigger::destroy_on_main_thread();
     });
@@ -230,6 +242,7 @@ pub fn set_trigger_hover_paused(app: AppHandle, paused: bool) {
 
 /// Shows the 36x36 native Win32 floating icon near `(x, y)` without stealing focus or spawning WebView2.
 pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
+    hide_radial_menu(app);
     let state = app.state::<AppState>();
     if let Ok(mut guard) = state.badge_anchor.lock() {
         *guard = Some((x, y));
@@ -254,14 +267,118 @@ pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
                 if let Ok(mut rect) = st.trigger_rect.lock() {
                     *rect = actual_rect;
                 }
+                sync_floating_hook_flag(&st);
             }
-            // Enable fast-path hook checks only AFTER trigger_rect is updated
-            mouse_hook::set_trigger_visible_flag(true);
         }
     });
 
     // Auto-hide badge after 3.2s if user ignores it (paused while hovered)
     schedule_trigger_auto_hide(app.clone(), gen, 3200);
+}
+
+pub fn is_point_inside_radial(app: &AppHandle, x: i32, y: i32) -> bool {
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    if !state.radial_visible.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(rect) = state.radial_rect.lock() else {
+        return false;
+    };
+    let (left, top, right, bottom) = *rect;
+    x >= left && x <= right && y >= top && y <= bottom
+}
+
+pub fn hide_radial_menu(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    state.radial_hover_paused.store(false, Ordering::SeqCst);
+    if !state.radial_visible.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    sync_floating_hook_flag(&state);
+    let _ = app.run_on_main_thread(|| {
+        crate::native_radial::hide_on_main_thread();
+    });
+}
+
+pub fn destroy_radial_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.radial_visible.store(false, Ordering::SeqCst);
+        state.radial_hover_paused.store(false, Ordering::SeqCst);
+        sync_floating_hook_flag(&state);
+    }
+    let _ = app.run_on_main_thread(|| {
+        crate::native_radial::destroy_on_main_thread();
+    });
+}
+
+fn schedule_radial_auto_hide(app: AppHandle, gen: u64, delay_ms: u64) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if let Some(st) = app.try_state::<AppState>() {
+            if st.radial_generation.load(Ordering::SeqCst) == gen
+                && !st.radial_hover_paused.load(Ordering::SeqCst)
+            {
+                hide_radial_menu(&app);
+            }
+        }
+    });
+}
+
+pub fn set_radial_hover_paused_inner(app: &AppHandle, paused: bool) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    state.radial_hover_paused.store(paused, Ordering::SeqCst);
+    if !paused && state.radial_visible.load(Ordering::SeqCst) {
+        let gen = state.radial_generation.load(Ordering::SeqCst);
+        schedule_radial_auto_hide(app.clone(), gen, 1100);
+    }
+}
+
+pub fn show_radial_menu_at(app: &AppHandle, x: i32, y: i32) {
+    hide_trigger_badge(app);
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.radial_anchor.lock() {
+        *guard = Some((x, y));
+    }
+    state.radial_hover_paused.store(false, Ordering::SeqCst);
+    let gen = state.radial_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    state.radial_visible.store(true, Ordering::SeqCst);
+
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(st) = app_ui.try_state::<AppState>() {
+            if !st.radial_visible.load(Ordering::SeqCst)
+                || st.radial_generation.load(Ordering::SeqCst) != gen
+            {
+                return;
+            }
+        }
+        if let Some(actual_rect) = crate::native_radial::show_at_on_main_thread(&app_ui, x, y) {
+            if let Some(st) = app_ui.try_state::<AppState>() {
+                if let Ok(mut rect) = st.radial_rect.lock() {
+                    *rect = actual_rect;
+                }
+                sync_floating_hook_flag(&st);
+            }
+        }
+    });
+
+    schedule_radial_auto_hide(app.clone(), gen, 4500);
+}
+
+pub fn expand_radial_from_badge(app: &AppHandle) {
+    let anchor = app
+        .try_state::<AppState>()
+        .and_then(|s| s.badge_anchor.lock().ok().and_then(|g| *g));
+    hide_trigger_badge(app);
+    if let Some((x, y)) = anchor {
+        show_radial_menu_at(app, x, y);
+    }
 }
 
 pub fn close_overlay_window(app: &AppHandle) {
@@ -1126,6 +1243,273 @@ pub async fn trigger_selection_from_badge_inner(app: AppHandle) -> Result<String
 #[tauri::command]
 pub async fn trigger_selection_from_badge(app: AppHandle) -> Result<String, String> {
     trigger_selection_from_badge_inner(app).await
+}
+
+fn is_predominantly_chinese(text: &str) -> bool {
+    let mut total = 0usize;
+    let mut cjk = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let code = ch as u32;
+        if (0x3040..=0x30ff).contains(&code) || (0xac00..=0xd7af).contains(&code) {
+            return false;
+        }
+        total += 1;
+        if (0x4e00..=0x9fff).contains(&code) || (0x3400..=0x4dbf).contains(&code) {
+            cjk += 1;
+        }
+    }
+    total > 0 && (cjk as f32 / total as f32) > 0.35
+}
+
+/// Captures the currently selected text (UIA first, then Ctrl+C with full-format clipboard restore)
+/// WITHOUT showing the main window or emitting events.
+async fn capture_selection_silent(app: &AppHandle) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    if state
+        .capture_selection_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(String::new());
+    }
+    let _in_flight_guard = BoolResetGuard(&state.capture_selection_in_flight);
+    let _suppress_guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let uia_res = tokio::task::spawn_blocking(|| {
+        capture::uia::read_selection(Duration::from_millis(300))
+    })
+    .await
+    .unwrap_or(capture::uia::UiaReadResult::Unavailable);
+
+    match uia_res {
+        capture::uia::UiaReadResult::PasswordBlocked => {
+            return Err("出于安全保护，不读取密码框内容".into());
+        }
+        capture::uia::UiaReadResult::Text(selected) => return Ok(selected),
+        capture::uia::UiaReadResult::Unavailable => {}
+    }
+
+    let previous_snapshot = tokio::task::spawn_blocking(capture::clipboard::snapshot)
+        .await
+        .unwrap_or_default();
+    let previous_text = if previous_snapshot.is_empty() {
+        app.clipboard().read_text().ok()
+    } else {
+        None
+    };
+    let seq_before = capture::get_clipboard_sequence_number();
+
+    if let Ok(Err(err)) = tokio::task::spawn_blocking(capture::simulate_copy_shortcut).await {
+        return Err(err);
+    }
+
+    let mut changed = false;
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if capture::get_clipboard_sequence_number() != seq_before {
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return Ok(String::new());
+    }
+
+    let mut selected = String::new();
+    for _ in 0..3 {
+        if let Ok(txt) = app.clipboard().read_text() {
+            selected = txt;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    if !previous_snapshot.is_empty() {
+        let _ =
+            tokio::task::spawn_blocking(move || capture::clipboard::restore(&previous_snapshot))
+                .await;
+    } else if let Some(prev) = previous_text {
+        let _ = app.clipboard().write_text(prev);
+    }
+    state
+        .last_clipboard_seq
+        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+
+    Ok(selected)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncomingActionPayload {
+    text: String,
+    action: QuickAction,
+}
+
+pub async fn trigger_radial_action_inner(
+    app: AppHandle,
+    action: QuickAction,
+) -> Result<(), String> {
+    hide_radial_menu(&app);
+    let anchor = app
+        .try_state::<AppState>()
+        .and_then(|s| s.radial_anchor.lock().ok().and_then(|g| *g));
+
+    let selected = match capture_selection_silent(&app).await {
+        Ok(s) if !s.trim().is_empty() => s,
+        Ok(_) => return Ok(()),
+        Err(err) => {
+            let app_show = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_main_window_at(&app_show, anchor);
+            });
+            let _ = app.emit("snaptrans:error", err);
+            return Ok(());
+        }
+    };
+
+    match action {
+        QuickAction::Translate => {
+            let app_show = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_main_window_at(&app_show, anchor);
+            });
+            let _ = app.emit("snaptrans:incoming-text", selected);
+        }
+        QuickAction::Explain | QuickAction::Polish | QuickAction::Summarize => {
+            let app_show = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_main_window_at(&app_show, anchor);
+            });
+            let _ = app.emit(
+                "snaptrans:incoming-action",
+                IncomingActionPayload {
+                    text: selected,
+                    action,
+                },
+            );
+        }
+        QuickAction::Speak => {
+            let _ = app.emit_to("main", "snaptrans:speak-text", selected);
+        }
+        QuickAction::TranslateAndReplace => {
+            let (provider, source_lang, target_lang) = {
+                let state = app.state::<AppState>();
+                let guard = state
+                    .config
+                    .lock()
+                    .map_err(|e| format!("读取配置锁失败: {e}"))?;
+                let prov = guard
+                    .providers
+                    .iter()
+                    .find(|p| p.id == guard.active_provider_id)
+                    .cloned()
+                    .ok_or_else(|| "未找到当前翻译引擎".to_string())?;
+                let mut tgt = guard.target_lang.clone();
+                if guard.source_lang == "auto"
+                    && tgt.starts_with("zh")
+                    && is_predominantly_chinese(&selected)
+                {
+                    tgt = "en".into();
+                }
+                (prov, guard.source_lang.clone(), tgt)
+            };
+
+            match providers::translate_collect(&app, &provider, &selected, &source_lang, &target_lang)
+                .await
+            {
+                Ok(translated) => {
+                    let state = app.state::<AppState>();
+                    let _guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
+                    let prev_snap = tokio::task::spawn_blocking(capture::clipboard::snapshot)
+                        .await
+                        .unwrap_or_default();
+                    let _ = app.clipboard().write_text(translated);
+                    state
+                        .last_clipboard_seq
+                        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+
+                    let paste_res =
+                        tokio::task::spawn_blocking(capture::simulate_paste_shortcut).await;
+                    if let Ok(Err(err)) = paste_res {
+                        let app_show = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            show_main_window_at(&app_show, anchor);
+                        });
+                        let _ = app.emit(
+                            "snaptrans:error",
+                            format!("{err}，译文已复制到剪贴板，请手动 Ctrl+V 粘贴"),
+                        );
+                        return Ok(());
+                    }
+
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if !prev_snap.is_empty() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            capture::clipboard::restore(&prev_snap)
+                        })
+                        .await;
+                    }
+                    state
+                        .last_clipboard_seq
+                        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
+                }
+                Err(err) => {
+                    let app_show = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        show_main_window_at(&app_show, anchor);
+                    });
+                    let _ = app.emit("snaptrans:error", err);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn run_action_stream(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request_id: String,
+    text: String,
+    action: QuickAction,
+    target_lang: String,
+    provider_id: String,
+) -> Result<(), String> {
+    let provider = {
+        let guard = state
+            .config
+            .lock()
+            .map_err(|e| format!("读取配置锁失败: {e}"))?;
+        guard
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .cloned()
+            .ok_or_else(|| format!("未找到翻译引擎: {provider_id}"))?
+    };
+
+    let mut guard = state
+        .active_translation
+        .lock()
+        .map_err(|e| format!("翻译任务锁异常: {e}"))?;
+    if let Some((_, old_handle)) = guard.take() {
+        old_handle.abort();
+    }
+
+    let req_id_clone = request_id.clone();
+    let join_handle = tokio::spawn(async move {
+        providers::run_action_stream(app, provider, req_id_clone, text, action, target_lang).await;
+    });
+    *guard = Some((request_id, join_handle.abort_handle()));
+
+    Ok(())
 }
 
 #[tauri::command]

@@ -26,8 +26,8 @@ mod win_impl {
         RegisterClassW, SetCursor, SetWindowPos, ShowWindow, UpdateLayeredWindow,
         CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -326,6 +326,12 @@ mod win_impl {
                     tauri::async_runtime::spawn(async move {
                         let _ = commands::trigger_selection_from_badge_inner(handle).await;
                     });
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                if let Some(app) = APP_HANDLE.get() {
+                    commands::expand_radial_from_badge(app);
                 }
                 LRESULT(0)
             }

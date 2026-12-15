@@ -27,7 +27,7 @@ mod win_hook {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
         SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT,
-        PM_NOREMOVE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT,
+        PM_NOREMOVE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN,
     };
 
     use crate::capture;
@@ -51,7 +51,7 @@ mod win_hook {
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let msg = wparam.0 as u32;
-            if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP {
+            if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_RBUTTONDOWN {
                 let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
                 let x = info.pt.x;
                 let y = info.pt.y;
@@ -61,7 +61,12 @@ mod win_hook {
                     DOWN_X.store(x, Ordering::Relaxed);
                     DOWN_Y.store(y, Ordering::Relaxed);
                     DOWN_TIME.store(t, Ordering::Relaxed);
-                    // Only notify consumer when the floating badge is actually visible
+                    if TRIGGER_VISIBLE.load(Ordering::Relaxed) {
+                        if let Some(tx) = SENDER.get() {
+                            let _ = tx.try_send(MouseAction::Down(x, y));
+                        }
+                    }
+                } else if msg == WM_RBUTTONDOWN {
                     if TRIGGER_VISIBLE.load(Ordering::Relaxed) {
                         if let Some(tx) = SENDER.get() {
                             let _ = tx.try_send(MouseAction::Down(x, y));
@@ -101,9 +106,11 @@ mod win_hook {
                 while let Some(action) = rx.recv().await {
                     match action {
                         MouseAction::Down(x, y) => {
-                            // Pure in-memory bounds check; zero cross-thread WebviewWindow calls
                             if !commands::is_point_inside_trigger(&app_for_task, x, y) {
                                 commands::hide_trigger_badge(&app_for_task);
+                            }
+                            if !commands::is_point_inside_radial(&app_for_task, x, y) {
+                                commands::hide_radial_menu(&app_for_task);
                             }
                         }
                         MouseAction::SelectUp(mut x, mut y) => {
@@ -114,6 +121,10 @@ mod win_hook {
                                         if !commands::is_point_inside_trigger(&app_for_task, dx, dy)
                                         {
                                             commands::hide_trigger_badge(&app_for_task);
+                                        }
+                                        if !commands::is_point_inside_radial(&app_for_task, dx, dy)
+                                        {
+                                            commands::hide_radial_menu(&app_for_task);
                                         }
                                     }
                                     MouseAction::SelectUp(nx, ny) => {
@@ -155,6 +166,9 @@ mod win_hook {
                             match mode {
                                 SelectionMode::Badge => {
                                     commands::show_trigger_badge_at(&app_for_task, x, y);
+                                }
+                                SelectionMode::Radial => {
+                                    commands::show_radial_menu_at(&app_for_task, x, y);
                                 }
                                 SelectionMode::Auto => {
                                     let _ = commands::capture_selection_text_inner(

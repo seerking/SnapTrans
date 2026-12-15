@@ -1,9 +1,21 @@
 export type ProviderKind = "openai_compatible" | "deepl" | "local_hunyuan";
-export type SelectionMode = "badge" | "auto" | "shortcut_only";
+export type SelectionMode = "badge" | "radial" | "auto" | "shortcut_only";
 export type ScreenshotMode = "adjustable" | "instant";
 export type OcrEngineKind = "rapid_ocr" | "windows_ocr" | "remote_ocr";
 export type ThemeMode = "system" | "light" | "dark";
+export type QuickAction =
+  | "translate"
+  | "translate_and_replace"
+  | "explain"
+  | "polish"
+  | "summarize"
+  | "speak";
 export type SettingsTab = "offline" | "shortcuts" | "providers";
+
+export interface IncomingActionEvent {
+  text: string;
+  action: QuickAction;
+}
 
 export interface ProviderConfig {
   id: string;

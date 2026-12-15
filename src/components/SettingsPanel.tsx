@@ -310,7 +310,7 @@ export function SettingsPanel() {
                   在线更新
                 </h2>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  当前版本：v{updateInfo?.currentVersion ?? "0.7.5"}
+                  当前版本：v{updateInfo?.currentVersion ?? "0.7.6"}
                   {updateInfo && !updateInfo.hasUpdate && "（已是最新）"}
                 </p>
               </div>
@@ -468,17 +468,34 @@ export function SettingsPanel() {
               </div>
             </div>
 
-            {/* 3-mode selection trigger */}
+            {/* 4-mode selection trigger */}
             <div className="space-y-1.5 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
               <span className="font-medium text-slate-700 dark:text-slate-200">
                 鼠标划词触发方式（自动排除终端与资源管理器）
               </span>
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="grid grid-cols-2 gap-1.5">
                 {(
                   [
-                    { id: "badge", label: "小图标浮标 (推荐)" },
-                    { id: "auto", label: "松手直接弹窗" },
-                    { id: "shortcut_only", label: "仅快捷键触发" },
+                    {
+                      id: "radial",
+                      label: "圆形快捷盘 (6 动作)",
+                      desc: "划词弹圆盘：翻译 / 回填 / 解释 / 润色 / 总结 / 朗读",
+                    },
+                    {
+                      id: "badge",
+                      label: "小图标浮标 (推荐防误触)",
+                      desc: "左键快速翻译，右键展开圆形快捷盘",
+                    },
+                    {
+                      id: "auto",
+                      label: "松手直接弹窗",
+                      desc: "选中松手立即弹出翻译窗",
+                    },
+                    {
+                      id: "shortcut_only",
+                      label: "仅快捷键触发",
+                      desc: "卸载鼠标钩子，零常驻开销",
+                    },
                   ] as const
                 ).map((item) => (
                   <button
@@ -490,13 +507,14 @@ export function SettingsPanel() {
                         mouseSelectionTranslate: item.id !== "shortcut_only",
                       })
                     }
-                    className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
+                    className={`rounded-lg border px-2.5 py-2 text-left transition ${
                       currentSelectionMode === item.id
                         ? "border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300"
                         : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
                     }`}
                   >
-                    {item.label}
+                    <div className="text-[11px] font-medium">{item.label}</div>
+                    <div className="mt-0.5 text-[10px] opacity-75">{item.desc}</div>
                   </button>
                 ))}
               </div>

@@ -5,6 +5,7 @@ import {
   type LocalLlmProgressEvent,
   type LocalLlmStatus,
   type ProviderConfig,
+  type QuickAction,
   type RapidOcrProgressEvent,
   type RapidOcrStatus,
   type SettingsTab,
@@ -23,6 +24,7 @@ import {
   installLocalHunyuan,
   installRapidOcr,
   loadConfig,
+  requestQuickAction,
   requestRefinement,
   requestTranslation,
   saveConfig,
@@ -162,6 +164,7 @@ interface AppState {
   upsertProvider: (provider: ProviderConfig) => Promise<void>;
   removeProvider: (providerId: string) => Promise<void>;
   translate: (overrideText?: string, fromIncoming?: boolean) => Promise<void>;
+  runQuickAction: (text: string, action: QuickAction) => Promise<void>;
   refineTranslation: (instruction: string) => Promise<void>;
   stopTranslation: () => Promise<void>;
   handleChunkEvent: (event: TranslateChunkEvent) => void;
@@ -442,6 +445,59 @@ export const useAppStore = create<AppState>((set, get) => {
           text,
           sourceLang,
           targetLang: resolvedTarget,
+          providerId: activeProviderId,
+        });
+      } catch (err) {
+        if (get().activeRequestId !== requestId) return;
+        set({
+          isTranslating: false,
+          activeRequestId: null,
+          activeRequestSourceText: null,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+
+    runQuickAction: async (rawText, action) => {
+      if (!get().configLoaded) {
+        await get().init();
+      }
+      let source = rawText;
+      if (get().config.autoUnwrapLines) {
+        source = unwrapOcrLines(source);
+      }
+      const text = source.trim();
+      if (!text) return;
+
+      clearPendingDelta();
+      const requestId = `act_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const { targetLang, activeProviderId } = get().config;
+      const actionBadge =
+        action === "explain"
+          ? "解释模式"
+          : action === "polish"
+            ? "润色模式"
+            : action === "summarize"
+              ? "总结模式"
+              : null;
+
+      set({
+        sourceText: source,
+        translatedText: "",
+        effectiveTargetLang: targetLang,
+        autoFlippedLabel: actionBadge,
+        isTranslating: true,
+        errorMessage: null,
+        activeRequestId: requestId,
+        activeRequestSourceText: source,
+      });
+
+      try {
+        await requestQuickAction({
+          requestId,
+          text,
+          action,
+          targetLang,
           providerId: activeProviderId,
         });
       } catch (err) {

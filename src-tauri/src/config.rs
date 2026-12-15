@@ -30,6 +30,8 @@ pub enum ProviderKind {
 pub enum SelectionMode {
     /// Show a lightweight non-activating icon near cursor; click to translate (default)
     Badge,
+    /// Show a non-activating 6-sector circular quick-action wheel around cursor
+    Radial,
     /// Immediately copy & open translator window on drag/double-click
     Auto,
     /// Disable mouse hook; only translate via global shortcut
@@ -40,6 +42,17 @@ impl Default for SelectionMode {
     fn default() -> Self {
         Self::Badge
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickAction {
+    Translate,
+    TranslateAndReplace,
+    Explain,
+    Polish,
+    Summarize,
+    Speak,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

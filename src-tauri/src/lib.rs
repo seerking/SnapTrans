@@ -4,6 +4,7 @@ mod config;
 mod local_llm;
 mod mouse_hook;
 mod native_overlay;
+mod native_radial;
 mod native_trigger;
 mod ocr;
 mod providers;
@@ -163,6 +164,11 @@ pub fn run() {
                 trigger_visible: AtomicBool::new(false),
                 trigger_hover_paused: AtomicBool::new(false),
                 trigger_rect: Mutex::new((0, 0, 0, 0)),
+                radial_anchor: Mutex::new(None),
+                radial_generation: AtomicU64::new(0),
+                radial_visible: AtomicBool::new(false),
+                radial_hover_paused: AtomicBool::new(false),
+                radial_rect: Mutex::new((0, 0, 0, 0)),
                 overlay_visible: AtomicBool::new(false),
                 overlay_opening: AtomicBool::new(false),
                 shortcuts_suspended: AtomicBool::new(false),
@@ -241,6 +247,7 @@ pub fn run() {
             commands::cancel_translation,
             commands::translate_text_stream,
             commands::refine_translation_stream,
+            commands::run_action_stream,
             commands::test_provider_connection,
             commands::check_update,
             commands::download_and_install_update,
@@ -263,6 +270,7 @@ pub fn run() {
             mouse_hook::set_mouse_hook_enabled(app_handle.clone(), false);
             shortcuts::unregister_all_shortcuts(app_handle);
             commands::destroy_trigger_window(app_handle);
+            commands::destroy_radial_window(app_handle);
             commands::destroy_overlay_window(app_handle);
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.local_llm.stop();

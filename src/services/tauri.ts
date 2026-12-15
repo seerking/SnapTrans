@@ -3,9 +3,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   DEFAULT_CONFIG,
   type AppConfig,
+  type IncomingActionEvent,
   type LocalLlmProgressEvent,
   type LocalLlmStatus,
   type ProviderConfig,
+  type QuickAction,
   type RapidOcrProgressEvent,
   type RapidOcrStatus,
   type TranslateChunkEvent,
@@ -107,8 +109,8 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
       hasUpdate: false,
-      currentVersion: "0.7.5",
-      latestVersion: "0.7.5",
+      currentVersion: "0.7.6",
+      latestVersion: "0.7.6",
       releaseNotes: "当前为浏览器预览模式",
       releaseUrl: "https://github.com/seerking/SnapTrans/releases",
     };
@@ -192,6 +194,39 @@ export async function requestRefinement(params: {
   });
 }
 
+export async function requestQuickAction(params: {
+  requestId: string;
+  text: string;
+  action: QuickAction;
+  targetLang: string;
+  providerId: string;
+}): Promise<void> {
+  if (!isTauriRuntime()) {
+    const demoText = `【动作预览：${params.action}】\n${params.text}`;
+    let i = 0;
+    const timer = window.setInterval(() => {
+      i += 4;
+      const delta = demoText.slice(i - 4, i);
+      const done = i >= demoText.length;
+      window.dispatchEvent(
+        new CustomEvent<TranslateChunkEvent>("snaptrans:chunk", {
+          detail: { requestId: params.requestId, delta, done },
+        })
+      );
+      if (done) window.clearInterval(timer);
+    }, 35);
+    return;
+  }
+
+  await invoke("run_action_stream", {
+    requestId: params.requestId,
+    text: params.text,
+    action: params.action,
+    targetLang: params.targetLang,
+    providerId: params.providerId,
+  });
+}
+
 export async function subscribeTranslateChunks(
   handler: (event: TranslateChunkEvent) => void
 ): Promise<UnlistenFn> {
@@ -214,6 +249,28 @@ export async function subscribeIncomingText(
     return () => {};
   }
   return listen<string>("snaptrans:incoming-text", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function subscribeIncomingAction(
+  handler: (event: IncomingActionEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<IncomingActionEvent>("snaptrans:incoming-action", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function subscribeSpeakText(
+  handler: (text: string) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<string>("snaptrans:speak-text", (event) => {
     handler(event.payload);
   });
 }

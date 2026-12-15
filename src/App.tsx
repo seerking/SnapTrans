@@ -5,16 +5,25 @@ import { useAppStore } from "./store/useAppStore";
 import {
   hideCurrentWindow,
   subscribeConfigUpdated,
+  subscribeIncomingAction,
   subscribeIncomingText,
   subscribeLocalLlmProgress,
   subscribeLocalLlmStatus,
   subscribeOpenSettings,
   subscribeRapidOcrProgress,
   subscribeRapidOcrStatus,
+  subscribeSpeakText,
   subscribeSystemError,
   subscribeTranslateChunks,
   subscribeUpdateProgress,
 } from "./services/tauri";
+
+function guessSpeechLangQuick(text: string): string {
+  if (/[\u3040-\u30ff]/.test(text)) return "ja-JP";
+  if (/[\uac00-\ud7af]/.test(text)) return "ko-KR";
+  if (/[\u4e00-\u9fff]/.test(text)) return "zh-CN";
+  return "en-US";
+}
 
 export default function App() {
   const activeView = useAppStore((s) => s.activeView);
@@ -66,6 +75,24 @@ export default function App() {
         const st = useAppStore.getState();
         st.setActiveView("translator");
         void st.translate(text, true);
+      })
+    );
+    register(
+      subscribeIncomingAction((ev) => {
+        const st = useAppStore.getState();
+        st.setActiveView("translator");
+        void st.runQuickAction(ev.text, ev.action);
+      })
+    );
+    register(
+      subscribeSpeakText((text) => {
+        if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+        const trimmed = text.trim();
+        if (!trimmed) return;
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(trimmed);
+        utter.lang = guessSpeechLangQuick(trimmed);
+        window.speechSynthesis.speak(utter);
       })
     );
     register(subscribeOpenSettings(() => useAppStore.getState().setActiveView("settings")));

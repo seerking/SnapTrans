@@ -1,6 +1,6 @@
 [package]
 name = "snaptrans"
-version = "0.7.5"
+version = "0.7.6"
 description = "SnapTrans (秒译) - Lightweight Windows screenshot OCR & LLM desktop translator"
 authors = ["seerking"]
 edition = "2021"
