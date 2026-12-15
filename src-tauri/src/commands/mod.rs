@@ -984,7 +984,8 @@ pub async fn capture_selection_text_inner(
             let _ = app.emit("snaptrans:incoming-text", selected.clone());
             return Ok(selected);
         }
-        capture::uia::UiaReadResult::Unavailable => {}
+        capture::uia::UiaReadResult::Unavailable
+        | capture::uia::UiaReadResult::EmptySelection => {}
     }
 
     // Fallback: snapshot all clipboard formats, inject Ctrl+C, read text, and restore full snapshot.
@@ -1291,7 +1292,8 @@ async fn capture_selection_silent(app: &AppHandle) -> Result<String, String> {
             return Err("出于安全保护，不读取密码框内容".into());
         }
         capture::uia::UiaReadResult::Text(selected) => return Ok(selected),
-        capture::uia::UiaReadResult::Unavailable => {}
+        capture::uia::UiaReadResult::Unavailable
+        | capture::uia::UiaReadResult::EmptySelection => {}
     }
 
     let previous_snapshot = tokio::task::spawn_blocking(capture::clipboard::snapshot)

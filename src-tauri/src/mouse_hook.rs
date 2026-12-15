@@ -17,7 +17,8 @@ pub fn set_trigger_visible_flag(visible: bool) {
 #[cfg(target_os = "windows")]
 mod win_hook {
     use super::TRIGGER_VISIBLE;
-    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
     use std::sync::{mpsc as std_mpsc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Manager};
@@ -25,9 +26,10 @@ mod win_hook {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
-        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT,
-        PM_NOREMOVE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN,
+        CallNextHookEx, DispatchMessageW, GetCursorInfo, GetMessageW, LoadCursorW, PeekMessageW,
+        PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, CURSORINFO,
+        CURSOR_SHOWING, HHOOK, IDC_IBEAM, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_MOUSE_LL,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN,
     };
 
     use crate::capture;
@@ -36,7 +38,7 @@ mod win_hook {
 
     enum MouseAction {
         Down(i32, i32),
-        SelectUp(i32, i32),
+        SelectUp(i32, i32, bool),
     }
 
     static SENDER: OnceLock<mpsc::Sender<MouseAction>> = OnceLock::new();
@@ -44,9 +46,34 @@ mod win_hook {
     static DOWN_X: AtomicI32 = AtomicI32::new(0);
     static DOWN_Y: AtomicI32 = AtomicI32::new(0);
     static DOWN_TIME: AtomicU32 = AtomicU32::new(0);
+    static DOWN_WAS_IBEAM: AtomicBool = AtomicBool::new(false);
+    static IBEAM_HCURSOR: AtomicIsize = AtomicIsize::new(0);
     static LAST_UP_X: AtomicI32 = AtomicI32::new(0);
     static LAST_UP_Y: AtomicI32 = AtomicI32::new(0);
     static LAST_UP_TIME: AtomicU32 = AtomicU32::new(0);
+
+    #[inline]
+    unsafe fn is_ibeam_cursor() -> bool {
+        let mut ibeam = IBEAM_HCURSOR.load(Ordering::Relaxed);
+        if ibeam == 0 {
+            if let Ok(cur) = LoadCursorW(None, IDC_IBEAM) {
+                ibeam = cur.0 as isize;
+                IBEAM_HCURSOR.store(ibeam, Ordering::Relaxed);
+            }
+        }
+        if ibeam == 0 {
+            return false;
+        }
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) != 0 {
+            ci.hCursor.0 as isize == ibeam
+        } else {
+            false
+        }
+    }
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
@@ -61,6 +88,7 @@ mod win_hook {
                     DOWN_X.store(x, Ordering::Relaxed);
                     DOWN_Y.store(y, Ordering::Relaxed);
                     DOWN_TIME.store(t, Ordering::Relaxed);
+                    DOWN_WAS_IBEAM.store(is_ibeam_cursor(), Ordering::Relaxed);
                     if TRIGGER_VISIBLE.load(Ordering::Relaxed) {
                         if let Some(tx) = SENDER.get() {
                             let _ = tx.try_send(MouseAction::Down(x, y));
@@ -87,8 +115,9 @@ mod win_hook {
                         && y.saturating_sub(prev_up_y).unsigned_abs() <= 8;
 
                     if is_drag_select || is_double_click {
+                        let was_ibeam = DOWN_WAS_IBEAM.load(Ordering::Relaxed) || is_ibeam_cursor();
                         if let Some(tx) = SENDER.get() {
-                            let _ = tx.try_send(MouseAction::SelectUp(x, y));
+                            let _ = tx.try_send(MouseAction::SelectUp(x, y, was_ibeam));
                         }
                     }
                 }
@@ -113,7 +142,7 @@ mod win_hook {
                                 commands::hide_radial_menu(&app_for_task);
                             }
                         }
-                        MouseAction::SelectUp(mut x, mut y) => {
+                        MouseAction::SelectUp(mut x, mut y, mut was_ibeam) => {
                             // Coalesce queued SelectUp bursts (e.g. triple-click or stale backlog)
                             while let Ok(next) = rx.try_recv() {
                                 match next {
@@ -127,9 +156,10 @@ mod win_hook {
                                             commands::hide_radial_menu(&app_for_task);
                                         }
                                     }
-                                    MouseAction::SelectUp(nx, ny) => {
+                                    MouseAction::SelectUp(nx, ny, n_ibeam) => {
                                         x = nx;
                                         y = ny;
+                                        was_ibeam = was_ibeam || n_ibeam;
                                     }
                                 }
                             }
@@ -160,6 +190,25 @@ mod win_hook {
                                 || capture::is_foreground_our_process()
                                 || capture::is_foreground_blacklisted_for_auto_copy(&excluded_apps)
                             {
+                                continue;
+                            }
+
+                            // Verify text was actually selected (prevents popping up when dragging blank space,
+                            // scrollbars, window titlebars, or empty inputs) without touching the clipboard.
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let uia_res = tokio::task::spawn_blocking(|| {
+                                capture::uia::read_selection(Duration::from_millis(120))
+                            })
+                            .await
+                            .unwrap_or(capture::uia::UiaReadResult::Unavailable);
+
+                            let has_valid_selection = match uia_res {
+                                capture::uia::UiaReadResult::Text(_) => true,
+                                capture::uia::UiaReadResult::PasswordBlocked
+                                | capture::uia::UiaReadResult::EmptySelection => false,
+                                capture::uia::UiaReadResult::Unavailable => was_ibeam,
+                            };
+                            if !has_valid_selection {
                                 continue;
                             }
 

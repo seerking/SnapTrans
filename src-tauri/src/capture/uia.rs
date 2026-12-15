@@ -9,7 +9,9 @@ pub enum UiaReadResult {
     Text(String),
     /// The focused control is a password input; callers must NOT fall back to Ctrl+C.
     PasswordBlocked,
-    /// Control does not expose `UIA_TextPattern`, has no selection, or timed out.
+    /// The control explicitly exposes `UIA_TextPattern`, and its selection is empty (0 chars).
+    EmptySelection,
+    /// Control does not expose `UIA_TextPattern` or timed out.
     Unavailable,
 }
 
@@ -107,11 +109,11 @@ mod imp {
                 return UiaReadResult::Unavailable;
             };
             let Ok(ranges) = text_pattern.GetSelection() else {
-                return UiaReadResult::Unavailable;
+                return UiaReadResult::EmptySelection;
             };
             let len = ranges.Length().unwrap_or(0);
             if len <= 0 {
-                return UiaReadResult::Unavailable;
+                return UiaReadResult::EmptySelection;
             }
             let mut parts = Vec::with_capacity(len as usize);
             for i in 0..len {
@@ -126,7 +128,7 @@ mod imp {
             }
             let joined = parts.join("\n");
             if joined.trim().is_empty() {
-                UiaReadResult::Unavailable
+                UiaReadResult::EmptySelection
             } else {
                 UiaReadResult::Text(joined)
             }
@@ -135,6 +137,8 @@ mod imp {
 
     fn read_selection_inner(auto: &IUIAutomation) -> UiaReadResult {
         unsafe {
+            let mut saw_text_pattern = false;
+
             // Fast path: check the currently focused element first.
             if let Ok(focused) = auto.GetFocusedElement() {
                 if is_password(&focused) {
@@ -145,9 +149,11 @@ mod imp {
                     .map(|c| c.to_string())
                     .unwrap_or_default();
                 if class_name != "#32769" {
-                    let res = extract_text_selection(&focused);
-                    if res != UiaReadResult::Unavailable {
-                        return res;
+                    match extract_text_selection(&focused) {
+                        UiaReadResult::Text(t) => return UiaReadResult::Text(t),
+                        UiaReadResult::PasswordBlocked => return UiaReadResult::PasswordBlocked,
+                        UiaReadResult::EmptySelection => saw_text_pattern = true,
+                        UiaReadResult::Unavailable => {}
                     }
                 }
             }
@@ -156,13 +162,25 @@ mod imp {
             // where focus stays on a container rather than the text surface.
             let hwnd = GetForegroundWindow();
             if hwnd == HWND::default() {
-                return UiaReadResult::Unavailable;
+                return if saw_text_pattern {
+                    UiaReadResult::EmptySelection
+                } else {
+                    UiaReadResult::Unavailable
+                };
             }
             let Ok(walker) = auto.ControlViewWalker() else {
-                return UiaReadResult::Unavailable;
+                return if saw_text_pattern {
+                    UiaReadResult::EmptySelection
+                } else {
+                    UiaReadResult::Unavailable
+                };
             };
             let Ok(root) = auto.ElementFromHandle(hwnd) else {
-                return UiaReadResult::Unavailable;
+                return if saw_text_pattern {
+                    UiaReadResult::EmptySelection
+                } else {
+                    UiaReadResult::Unavailable
+                };
             };
 
             let started = Instant::now();
@@ -177,10 +195,8 @@ mod imp {
 
                 match extract_text_selection(&node) {
                     UiaReadResult::Text(t) => return UiaReadResult::Text(t),
-                    UiaReadResult::PasswordBlocked => {
-                        // Do not descend into password controls; keep checking siblings only if needed.
-                        continue;
-                    }
+                    UiaReadResult::PasswordBlocked => continue,
+                    UiaReadResult::EmptySelection => saw_text_pattern = true,
                     UiaReadResult::Unavailable => {}
                 }
 
@@ -191,7 +207,11 @@ mod imp {
                 }
             }
 
-            UiaReadResult::Unavailable
+            if saw_text_pattern {
+                UiaReadResult::EmptySelection
+            } else {
+                UiaReadResult::Unavailable
+            }
         }
     }
 }
