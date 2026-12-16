@@ -44,7 +44,7 @@ mod win_impl {
     /// 6 sectors clockwise starting from 12 o'clock (-90 deg).
     const SECTORS: [(QuickAction, &str); 6] = [
         (QuickAction::Translate, "翻译"),
-        (QuickAction::TranslateAndReplace, "回填"),
+        (QuickAction::Copy, "复制"),
         (QuickAction::Explain, "解释"),
         (QuickAction::Polish, "润色"),
         (QuickAction::Summarize, "总结"),

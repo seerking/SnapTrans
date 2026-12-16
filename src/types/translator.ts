@@ -5,7 +5,7 @@ export type OcrEngineKind = "rapid_ocr" | "windows_ocr" | "remote_ocr";
 export type ThemeMode = "system" | "light" | "dark";
 export type QuickAction =
   | "translate"
-  | "translate_and_replace"
+  | "copy"
   | "explain"
   | "polish"
   | "summarize"

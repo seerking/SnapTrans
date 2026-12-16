@@ -382,7 +382,8 @@ pub async fn run_action_stream(
     }
 }
 
-/// Non-streaming translation helper used by silent "Translate & Replace" radial action.
+/// Non-streaming translation helper for silent/background translation flows.
+#[allow(dead_code)]
 pub async fn translate_collect(
     app: &AppHandle,
     provider: &ProviderConfig,

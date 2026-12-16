@@ -1246,25 +1246,6 @@ pub async fn trigger_selection_from_badge(app: AppHandle) -> Result<String, Stri
     trigger_selection_from_badge_inner(app).await
 }
 
-fn is_predominantly_chinese(text: &str) -> bool {
-    let mut total = 0usize;
-    let mut cjk = 0usize;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        let code = ch as u32;
-        if (0x3040..=0x30ff).contains(&code) || (0xac00..=0xd7af).contains(&code) {
-            return false;
-        }
-        total += 1;
-        if (0x4e00..=0x9fff).contains(&code) || (0x3400..=0x4dbf).contains(&code) {
-            cjk += 1;
-        }
-    }
-    total > 0 && (cjk as f32 / total as f32) > 0.35
-}
-
 /// Captures the currently selected text (UIA first, then Ctrl+C with full-format clipboard restore)
 /// WITHOUT showing the main window or emitting events.
 async fn capture_selection_silent(app: &AppHandle) -> Result<String, String> {
@@ -1398,76 +1379,20 @@ pub async fn trigger_radial_action_inner(
         QuickAction::Speak => {
             let _ = app.emit_to("main", "snaptrans:speak-text", selected);
         }
-        QuickAction::TranslateAndReplace => {
-            let (provider, source_lang, target_lang) = {
-                let state = app.state::<AppState>();
-                let guard = state
-                    .config
-                    .lock()
-                    .map_err(|e| format!("读取配置锁失败: {e}"))?;
-                let prov = guard
-                    .providers
-                    .iter()
-                    .find(|p| p.id == guard.active_provider_id)
-                    .cloned()
-                    .ok_or_else(|| "未找到当前翻译引擎".to_string())?;
-                let mut tgt = guard.target_lang.clone();
-                if guard.source_lang == "auto"
-                    && tgt.starts_with("zh")
-                    && is_predominantly_chinese(&selected)
-                {
-                    tgt = "en".into();
-                }
-                (prov, guard.source_lang.clone(), tgt)
-            };
-
-            match providers::translate_collect(&app, &provider, &selected, &source_lang, &target_lang)
-                .await
-            {
-                Ok(translated) => {
-                    let state = app.state::<AppState>();
-                    let _guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
-                    let prev_snap = tokio::task::spawn_blocking(capture::clipboard::snapshot)
-                        .await
-                        .unwrap_or_default();
-                    let _ = app.clipboard().write_text(translated);
-                    state
-                        .last_clipboard_seq
-                        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
-
-                    let paste_res =
-                        tokio::task::spawn_blocking(capture::simulate_paste_shortcut).await;
-                    if let Ok(Err(err)) = paste_res {
-                        let app_show = app.clone();
-                        let _ = app.run_on_main_thread(move || {
-                            show_main_window_at(&app_show, anchor);
-                        });
-                        let _ = app.emit(
-                            "snaptrans:error",
-                            format!("{err}，译文已复制到剪贴板，请手动 Ctrl+V 粘贴"),
-                        );
-                        return Ok(());
-                    }
-
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    if !prev_snap.is_empty() {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            capture::clipboard::restore(&prev_snap)
-                        })
-                        .await;
-                    }
-                    state
-                        .last_clipboard_seq
-                        .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
-                }
-                Err(err) => {
-                    let app_show = app.clone();
-                    let _ = app.run_on_main_thread(move || {
-                        show_main_window_at(&app_show, anchor);
-                    });
-                    let _ = app.emit("snaptrans:error", err);
-                }
+        QuickAction::Copy => {
+            let state = app.state::<AppState>();
+            let _guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
+            if let Err(err) = app.clipboard().write_text(selected) {
+                let app_show = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    show_main_window_at(&app_show, anchor);
+                });
+                let _ = app.emit("snaptrans:error", format!("写入剪贴板失败: {err}"));
+                return Ok(());
             }
+            state
+                .last_clipboard_seq
+                .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
         }
     }
 

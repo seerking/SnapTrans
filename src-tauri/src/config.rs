@@ -48,7 +48,7 @@ impl Default for SelectionMode {
 #[serde(rename_all = "snake_case")]
 pub enum QuickAction {
     Translate,
-    TranslateAndReplace,
+    Copy,
     Explain,
     Polish,
     Summarize,

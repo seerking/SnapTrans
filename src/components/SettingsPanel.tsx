@@ -310,7 +310,7 @@ export function SettingsPanel() {
                   在线更新
                 </h2>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  当前版本：v{updateInfo?.currentVersion ?? "0.7.7"}
+                  当前版本：v{updateInfo?.currentVersion ?? "0.7.8"}
                   {updateInfo && !updateInfo.hasUpdate && "（已是最新）"}
                 </p>
               </div>
@@ -479,7 +479,7 @@ export function SettingsPanel() {
                     {
                       id: "radial",
                       label: "圆形快捷盘 (6 动作)",
-                      desc: "划词弹圆盘：翻译 / 回填 / 解释 / 润色 / 总结 / 朗读",
+                      desc: "划词弹圆盘：翻译 / 复制 / 解释 / 润色 / 总结 / 朗读",
                     },
                     {
                       id: "badge",
