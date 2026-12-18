@@ -1,7 +1,7 @@
 {
   "name": "snaptrans",
   "private": true,
-  "version": "0.7.10",
+  "version": "0.7.11",
   "description": "SnapTrans (秒译) - Lightweight Windows screenshot OCR & LLM desktop translator",
   "type": "module",
   "scripts": {

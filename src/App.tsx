@@ -9,6 +9,7 @@ import {
   subscribeIncomingText,
   subscribeLocalLlmProgress,
   subscribeLocalLlmStatus,
+  subscribeOcrExtracted,
   subscribeOpenSettings,
   subscribeRapidOcrProgress,
   subscribeRapidOcrStatus,
@@ -75,6 +76,13 @@ export default function App() {
         const st = useAppStore.getState();
         st.setActiveView("translator");
         void st.translate(text, true);
+      })
+    );
+    register(
+      subscribeOcrExtracted((ev) => {
+        useAppStore
+          .getState()
+          .applyExtractedText(ev.text, ev.copied, ev.copyError ?? null);
       })
     );
     register(

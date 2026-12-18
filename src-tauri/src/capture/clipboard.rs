@@ -126,6 +126,37 @@ mod imp {
         }
         true
     }
+
+    /// Reliably writes UTF-16LE text (`CF_UNICODETEXT`) to the Windows clipboard with retries.
+    pub fn write_unicode_text(text: &str) -> Result<(), String> {
+        const CF_UNICODETEXT: u32 = 13;
+        let Some(_guard) = ClipboardGuard::open() else {
+            return Err("剪贴板正被其他程序占用，写入失败".into());
+        };
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+        unsafe {
+            if EmptyClipboard().is_err() {
+                return Err("清空剪贴板失败".into());
+            }
+            let hglobal = GlobalAlloc(GMEM_MOVEABLE, byte_len)
+                .map_err(|e| format!("分配剪贴板内存失败: {e}"))?;
+            let ptr = GlobalLock(hglobal) as *mut u16;
+            if ptr.is_null() {
+                let _ = GlobalFree(hglobal);
+                return Err("锁定剪贴板内存失败".into());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hglobal);
+
+            if SetClipboardData(CF_UNICODETEXT, HANDLE(hglobal.0)).is_err() {
+                let _ = GlobalFree(hglobal);
+                return Err("写入剪贴板数据失败".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -139,6 +170,10 @@ mod imp {
     pub fn restore(_snap: &ClipboardSnapshot) -> bool {
         false
     }
+
+    pub fn write_unicode_text(_text: &str) -> Result<(), String> {
+        Err("非 Windows 平台".into())
+    }
 }
 
-pub use imp::{restore, snapshot};
+pub use imp::{restore, snapshot, write_unicode_text};

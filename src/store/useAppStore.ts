@@ -128,6 +128,7 @@ interface AppState {
   autoFlippedLabel: string | null;
   isTranslating: boolean;
   errorMessage: string | null;
+  ocrNotice: string | null;
   activeRequestId: string | null;
   activeRequestSourceText: string | null;
 
@@ -169,6 +170,7 @@ interface AppState {
   stopTranslation: () => Promise<void>;
   handleChunkEvent: (event: TranslateChunkEvent) => void;
   setErrorMessage: (message: string | null) => void;
+  applyExtractedText: (text: string, copied: boolean, copyError: string | null) => void;
   clear: () => void;
   navigateHistory: (delta: -1 | 1) => void;
   selectHistoryItem: (index: number) => void;
@@ -220,6 +222,7 @@ export const useAppStore = create<AppState>((set, get) => {
     autoFlippedLabel: null,
     isTranslating: false,
     errorMessage: null,
+    ocrNotice: null,
     activeRequestId: null,
     activeRequestSourceText: null,
 
@@ -300,7 +303,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    setSourceText: (text) => set({ sourceText: text, errorMessage: null }),
+    setSourceText: (text) => set({ sourceText: text, errorMessage: null, ocrNotice: null }),
 
     setSourceLang: async (lang) => {
       const next = { ...get().config, sourceLang: lang };
@@ -435,6 +438,7 @@ export const useAppStore = create<AppState>((set, get) => {
         autoFlippedLabel,
         isTranslating: true,
         errorMessage: null,
+        ocrNotice: null,
         activeRequestId: requestId,
         activeRequestSourceText: rawSource,
       });
@@ -666,6 +670,27 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set({
         errorMessage: message,
+        ocrNotice: null,
+        isTranslating: false,
+        activeRequestId: null,
+        activeRequestSourceText: null,
+      });
+      get().setActiveView("translator");
+    },
+
+    applyExtractedText: (text, copied, copyError) => {
+      clearPendingDelta();
+      const prevReq = get().activeRequestId;
+      if (prevReq) {
+        void cancelTranslation(prevReq).catch(() => {});
+      }
+      const charCount = Array.from(text).length;
+      set({
+        sourceText: text,
+        translatedText: "",
+        autoFlippedLabel: null,
+        errorMessage: copied ? null : copyError ?? "写入剪贴板失败，请点击下方「原文」手动复制",
+        ocrNotice: copied ? `已提取 ${charCount} 字并复制到剪贴板` : null,
         isTranslating: false,
         activeRequestId: null,
         activeRequestSourceText: null,
@@ -682,6 +707,7 @@ export const useAppStore = create<AppState>((set, get) => {
         translatedText: "",
         autoFlippedLabel: null,
         errorMessage: null,
+        ocrNotice: null,
         isTranslating: false,
         activeRequestId: null,
         activeRequestSourceText: null,

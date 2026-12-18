@@ -851,9 +851,8 @@ pub async fn run_ocr_on_capture(
             if preferred_engine == OcrEngineKind::RemoteOcr {
                 match ocr::remote::recognize_bgra8(&remote_url, &remote_key, &cropped, cw, ch).await
                 {
-                    Ok(text) => Ok(text),
-                    Err(err) => {
-                        eprintln!("Remote OCR failed, falling back to local OCR: {err}");
+                    Ok(text) if !text.trim().is_empty() => Ok(text),
+                    Ok(_) | Err(_) => {
                         let app_for_ocr = app.clone();
                         tokio::task::spawn_blocking(move || {
                             let st = app_for_ocr.state::<AppState>();
@@ -864,7 +863,9 @@ pub async fn run_ocr_on_capture(
                                     .rapid_ocr
                                     .recognize_bgra8_blocking(&app_for_ocr, &cropped, cw, ch)
                                 {
-                                    return Ok(text);
+                                    if !text.trim().is_empty() {
+                                        return Ok(text);
+                                    }
                                 }
                             }
                             ocr::recognize_windows_bgra8(&cropped, cw, ch)
@@ -887,7 +888,17 @@ pub async fn run_ocr_on_capture(
                             .rapid_ocr
                             .recognize_bgra8_blocking(&app_for_ocr, &cropped, cw, ch)
                         {
-                            Ok(text) => return Ok(text),
+                            Ok(text) if !text.trim().is_empty() => return Ok(text),
+                            Ok(_) => {
+                                // Empty result from RapidOCR: try Windows OCR as a second chance
+                                if let Ok(win_text) = ocr::recognize_windows_bgra8(&cropped, cw, ch)
+                                {
+                                    if !win_text.trim().is_empty() {
+                                        return Ok(win_text);
+                                    }
+                                }
+                                return Ok(String::new());
+                            }
                             Err(rapid_err) => {
                                 eprintln!("RapidOCR failed, falling back to Windows OCR: {rapid_err}");
                                 // Seamless fallback to built-in Windows OCR if RapidOCR fails
@@ -909,15 +920,48 @@ pub async fn run_ocr_on_capture(
 
     if copy_only {
         if let Ok(ref text) = ocr_res {
-            if !text.trim().is_empty() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let text_to_copy = trimmed.to_string();
                 let state = app.state::<AppState>();
                 let _guard = ClipboardSuppressGuard::enter(&state.clipboard_suppress_count);
-                let _ = app.clipboard().write_text(text.clone());
+
+                let text_for_win = text_to_copy.clone();
+                let copy_res = tokio::task::spawn_blocking(move || {
+                    capture::clipboard::write_unicode_text(&text_for_win)
+                })
+                .await
+                .map_err(|e| format!("剪贴板写入线程异常: {e}"))
+                .and_then(|r| r)
+                .or_else(|_| {
+                    app.clipboard()
+                        .write_text(text_to_copy.clone())
+                        .map_err(|e| format!("写入剪贴板失败: {e}"))
+                });
+
                 state
                     .last_clipboard_seq
                     .store(capture::get_clipboard_sequence_number(), Ordering::SeqCst);
-                let _ = app.emit("snaptrans:ocr-copied", text.chars().count());
-                return Ok(text.clone());
+
+                let (copied, copy_error) = match copy_res {
+                    Ok(()) => (true, None),
+                    Err(e) => (false, Some(e)),
+                };
+
+                let app_show = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    show_main_window_at(&app_show, Some(anchor));
+                });
+
+                let _ = app.emit(
+                    "snaptrans:ocr-extracted",
+                    serde_json::json!({
+                        "text": text_to_copy,
+                        "copied": copied,
+                        "copyError": copy_error,
+                    }),
+                );
+                return Ok(text_to_copy);
             }
         }
     }
@@ -1528,7 +1572,8 @@ pub async fn ocr_image_base64(app: AppHandle, image_base64: String) -> Result<St
 
     if preferred_engine == OcrEngineKind::RemoteOcr {
         match ocr::remote::recognize_base64(&remote_url, &remote_key, &image_base64).await {
-            Ok(text) => return Ok(text),
+            Ok(text) if !text.trim().is_empty() => return Ok(text),
+            Ok(_) => {}
             Err(err) => {
                 eprintln!("Remote OCR failed on image, falling back to local OCR: {err}");
                 primary_err = Some(err);
@@ -1550,7 +1595,8 @@ pub async fn ocr_image_base64(app: AppHandle, image_base64: String) -> Result<St
                 .rapid_ocr
                 .recognize_base64_blocking(&app_for_ocr, &image_base64)
             {
-                Ok(text) => return Ok(text),
+                Ok(text) if !text.trim().is_empty() => return Ok(text),
+                Ok(_) => {}
                 Err(err) => {
                     eprintln!("RapidOCR failed on image, falling back to Windows OCR: {err}");
                     rapid_err = Some(err);

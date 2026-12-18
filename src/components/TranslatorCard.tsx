@@ -118,6 +118,7 @@ export function TranslatorCard() {
     autoFlippedLabel,
     isTranslating,
     errorMessage,
+    ocrNotice,
     history,
     historyIndex,
     historyOpen,
@@ -149,6 +150,7 @@ export function TranslatorCard() {
       autoFlippedLabel: s.autoFlippedLabel,
       isTranslating: s.isTranslating,
       errorMessage: s.errorMessage,
+      ocrNotice: s.ocrNotice,
       history: s.history,
       historyIndex: s.historyIndex,
       historyOpen: s.historyOpen,
@@ -828,6 +830,15 @@ export function TranslatorCard() {
             </div>
           </div>
         </section>
+
+        {ocrNotice && (
+          <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/90 px-3 py-1.5 text-xs font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300">
+            <span className="inline-flex items-center gap-1.5">
+              <Check className="h-3.5 w-3.5 shrink-0" />
+              {ocrNotice}
+            </span>
+          </div>
+        )}
 
         {/* Translated Result Area */}
         <section className="flex min-h-0 flex-1 flex-col rounded-xl border border-sky-200/70 bg-gradient-to-b from-sky-50/50 to-white p-3 dark:border-sky-900/60 dark:from-sky-950/30 dark:to-slate-900/40">

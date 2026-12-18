@@ -109,8 +109,8 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
       hasUpdate: false,
-      currentVersion: "0.7.10",
-      latestVersion: "0.7.10",
+      currentVersion: "0.7.11",
+      latestVersion: "0.7.11",
       releaseNotes: "当前为浏览器预览模式",
       releaseUrl: "https://github.com/seerking/SnapTrans/releases",
     };
@@ -436,4 +436,19 @@ export async function ocrImageBase64(imageBase64: string): Promise<string> {
     return "【预览模式】已从图片提取示例文字";
   }
   return invoke<string>("ocr_image_base64", { imageBase64 });
+}
+
+export interface OcrExtractedEvent {
+  text: string;
+  copied: boolean;
+  copyError?: string | null;
+}
+
+export async function subscribeOcrExtracted(
+  handler: (event: OcrExtractedEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<OcrExtractedEvent>("snaptrans:ocr-extracted", (event) => {
+    handler(event.payload);
+  });
 }
