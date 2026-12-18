@@ -4,9 +4,7 @@
 @layer base {
   html,
   body,
-  #root,
-  #overlay-root,
-  #trigger-root {
+  #root {
     height: 100%;
     margin: 0;
     padding: 0;
