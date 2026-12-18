@@ -11,12 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
+use crate::assets::{verify_pinned_file, RAPID_OCR};
 use crate::providers::shared_http_client;
 
-const RAPID_OCR_GITHUB_URL: &str =
-    "https://github.com/hiroi-sora/RapidOCR-json/releases/download/v0.2.0/RapidOCR-json_v0.2.0.7z";
-const RAPID_OCR_MIRROR_URL: &str =
-    "https://gh-proxy.com/https://github.com/hiroi-sora/RapidOCR-json/releases/download/v0.2.0/RapidOCR-json_v0.2.0.7z";
 const RAPID_OCR_MIN_ARCHIVE_BYTES: u64 = 5_000_000;
 const IDLE_SHUTDOWN_MS: u64 = 10 * 60 * 1000;
 const OCR_IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -508,8 +505,8 @@ impl RapidOcrManager {
         let part_path = archive_path.with_extension("part");
         let url_meta_path = archive_path.with_extension("part.url");
         let url = match mirror {
-            "gh_proxy" => RAPID_OCR_MIRROR_URL,
-            _ => RAPID_OCR_GITHUB_URL,
+            "gh_proxy" => RAPID_OCR.mirror_url.unwrap_or(RAPID_OCR.url),
+            _ => RAPID_OCR.url,
         };
 
         // Reset partial file if mirror/URL changed to prevent concatenating mismatched bytes
@@ -625,6 +622,13 @@ impl RapidOcrManager {
             let _ = fs::remove_file(&part_path);
             let _ = fs::remove_file(&url_meta_path);
             return Err("下载的 RapidOCR 压缩包校验失败（文件损坏或非 7z 归档），请切换下载源重试".into());
+        }
+
+        // Mirror bytes are trusted only if they match the pinned digest.
+        if let Err(e) = verify_pinned_file(&part_path, &RAPID_OCR) {
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&url_meta_path);
+            return Err(e);
         }
 
         if archive_path.exists() {
