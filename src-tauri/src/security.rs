@@ -480,3 +480,30 @@ pub fn set_launch_at_startup(_enabled: bool) -> Result<(), String> {
 pub fn sync_launch_at_startup(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trip() {
+        let bytes = [0x00u8, 0x0f, 0xa5, 0xff, 0x10];
+        assert_eq!(bytes_to_hex(&bytes), "000fa5ff10");
+        assert_eq!(hex_to_bytes("000fa5ff10").unwrap(), bytes);
+        assert_eq!(hex_to_bytes("A5FF").unwrap(), vec![0xa5, 0xff]);
+    }
+
+    #[test]
+    fn hex_rejects_odd_length_and_non_hex() {
+        assert!(hex_to_bytes("abc").is_none());
+        assert!(hex_to_bytes("zz").is_none());
+        assert_eq!(hex_to_bytes("").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn zeroize_clears_buffer() {
+        let mut buf = vec![1u8, 2, 3, 4];
+        zeroize_bytes(&mut buf);
+        assert_eq!(buf, vec![0, 0, 0, 0]);
+    }
+}
