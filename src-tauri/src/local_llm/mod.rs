@@ -364,7 +364,10 @@ fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> Result<(), String>
         if entry.is_dir() {
             continue;
         }
-        let Some(fname) = Path::new(entry.name())
+        let Ok(entry_name) = entry.name() else {
+            continue;
+        };
+        let Some(fname) = Path::new(&*entry_name)
             .file_name()
             .and_then(|n| n.to_str())
             .map(|s| s.to_string())
