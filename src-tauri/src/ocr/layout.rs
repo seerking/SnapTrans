@@ -724,4 +724,21 @@ mod tests {
         let merged = merge_text_blocks(&blocks);
         assert_eq!(merged, "Left line 1 Left line 2\nRight line 1 Right line 2");
     }
+
+    #[test]
+    fn empty_input_merges_to_empty_string() {
+        assert_eq!(merge_text_blocks(&[]), "");
+    }
+
+    #[test]
+    fn single_block_returns_its_text() {
+        let blocks = vec![OcrTextBlock::from_bbox(
+            "Hello world".into(),
+            10.0,
+            10.0,
+            200.0,
+            30.0,
+        )];
+        assert_eq!(merge_text_blocks(&blocks), "Hello world");
+    }
 }

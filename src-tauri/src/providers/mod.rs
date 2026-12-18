@@ -624,6 +624,7 @@ pub async fn translate_collect(
     }
 }
 
+#[derive(Debug, PartialEq)]
 enum SseLineAction {
     Continue,
     Delta(String),
@@ -1159,6 +1160,64 @@ pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String
             }
             let ms = start.elapsed().as_millis();
             Ok(format!("DeepL 连接正常 ({ms} ms)"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_parses_normal_delta() {
+        let line = r#"data: {"choices":[{"delta":{"content":"你好"}}]}"#;
+        assert_eq!(
+            parse_sse_line(line).unwrap(),
+            SseLineAction::Delta("你好".to_string())
+        );
+    }
+
+    #[test]
+    fn sse_done_marker() {
+        assert_eq!(parse_sse_line("data: [DONE]").unwrap(), SseLineAction::Done);
+        assert_eq!(parse_sse_line("data:[DONE] ").unwrap(), SseLineAction::Done);
+    }
+
+    #[test]
+    fn sse_ignores_non_data_lines() {
+        for line in ["", ": keep-alive", "event: ping", "id: 42"] {
+            assert_eq!(parse_sse_line(line).unwrap(), SseLineAction::Continue);
+        }
+    }
+
+    #[test]
+    fn sse_empty_or_missing_delta_continues() {
+        for line in [
+            r#"data: {"choices":[{"delta":{"content":""}}]}"#,
+            r#"data: {"choices":[{"delta":{}}]}"#,
+            r#"data: {"choices":[]}"#,
+        ] {
+            assert_eq!(parse_sse_line(line).unwrap(), SseLineAction::Continue);
+        }
+    }
+
+    #[test]
+    fn sse_embedded_error_object() {
+        let err = parse_sse_line(r#"data: {"error":{"message":"rate limited","code":429}}"#)
+            .unwrap_err();
+        assert!(err.contains("rate limited"), "{err}");
+    }
+
+    #[test]
+    fn sse_embedded_error_string() {
+        let err = parse_sse_line(r#"data: {"error":"invalid api key"}"#).unwrap_err();
+        assert!(err.contains("invalid api key"), "{err}");
+    }
+
+    #[test]
+    fn sse_malformed_json_does_not_error() {
+        for line in ["data: {not json", "data: ", "data: null", "data: 123"] {
+            assert_eq!(parse_sse_line(line).unwrap(), SseLineAction::Continue);
         }
     }
 }

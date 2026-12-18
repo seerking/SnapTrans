@@ -400,3 +400,88 @@ pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
         format!("Failed to commit config: {e}")
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_with_secrets() -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.ocr_remote_key = "ocr-secret".into();
+        cfg.providers[1].api_key = "sk-test-123".into();
+        cfg
+    }
+
+    #[test]
+    fn sanitize_strips_keys_and_sets_flags() {
+        let out = sanitize_for_frontend(&cfg_with_secrets());
+        assert!(out.ocr_remote_key.is_empty());
+        assert!(out.has_ocr_remote_key);
+        assert!(out.providers[1].api_key.is_empty());
+        assert!(out.providers[1].has_api_key);
+        // Providers without a key report has_api_key = false.
+        assert!(!out.providers[0].has_api_key);
+    }
+
+    #[test]
+    fn sanitize_whitespace_key_counts_as_missing() {
+        let mut cfg = AppConfig::default();
+        cfg.providers[1].api_key = "   ".into();
+        let out = sanitize_for_frontend(&cfg);
+        assert!(!out.providers[1].has_api_key);
+    }
+
+    #[test]
+    fn merge_restores_stored_secrets_when_frontend_left_blank() {
+        let stored = cfg_with_secrets();
+        let mut incoming = sanitize_for_frontend(&stored);
+        merge_secrets_from_stored(&mut incoming, &stored);
+        assert_eq!(incoming.ocr_remote_key, "ocr-secret");
+        assert_eq!(incoming.providers[1].api_key, "sk-test-123");
+        assert!(incoming.has_ocr_remote_key);
+        assert!(incoming.providers[1].has_api_key);
+    }
+
+    #[test]
+    fn merge_keeps_new_key_and_clears_flag_when_removed() {
+        let stored = cfg_with_secrets();
+        let mut incoming = sanitize_for_frontend(&stored);
+        incoming.providers[1].api_key = "sk-new".into();
+        // User cleared the OCR key: blank + flag false must not resurrect the stored one.
+        incoming.has_ocr_remote_key = false;
+        merge_secrets_from_stored(&mut incoming, &stored);
+        assert_eq!(incoming.providers[1].api_key, "sk-new");
+        assert!(incoming.ocr_remote_key.is_empty());
+        assert!(!incoming.has_ocr_remote_key);
+    }
+
+    #[test]
+    fn default_config_is_offline_first() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.active_provider_id, "hunyuan-local");
+        assert_eq!(cfg.ocr_engine, OcrEngineKind::RapidOcr);
+        assert!(cfg
+            .providers
+            .iter()
+            .all(|p| p.api_key.is_empty() || p.api_key == "ollama"));
+    }
+
+    #[test]
+    fn missing_fields_deserialize_to_defaults() {
+        // Older config files lack newer fields; serde defaults must fill them.
+        let json = r#"{
+            "activeProviderId": "openai-default",
+            "sourceLang": "auto",
+            "targetLang": "en",
+            "clipboardWatch": false,
+            "autoHideOnBlur": true,
+            "launchAtStartup": false,
+            "shortcuts": {"screenshot": "Alt+Q", "selection": "Alt+D", "toggleWindow": "Alt+Space"},
+            "providers": []
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        assert!(cfg.mouse_selection_translate);
+        assert_eq!(cfg.ocr_remote_url, default_ocr_remote_url());
+        assert_eq!(cfg.selection_mode, SelectionMode::Badge);
+    }
+}
