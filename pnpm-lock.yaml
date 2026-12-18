@@ -13,7 +13,7 @@ importers:
         version: 2.13.0
       lucide-react:
         specifier: ^1.92.0
-        version: 1.92.0(@types/react@19.3.3)(react@19.3.1)
+        version: 1.92.0(@types/react@19.3.4)(react@19.3.1)
       react:
         specifier: ^19.0.0
         version: 19.3.1
@@ -1546,11 +1546,11 @@ snapshots:
     dependencies:
       yallist: 3.1.1
 
-  lucide-react@1.92.0(@types/react@19.3.3)(react@19.3.1):
+  lucide-react@1.92.0(@types/react@19.3.4)(react@19.3.1):
     dependencies:
       react: 19.3.1
     optionalDependencies:
-      '@types/react': 19.3.3
+      '@types/react': 19.3.4
 
   magic-string@1.4.5:
     dependencies:
