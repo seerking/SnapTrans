@@ -136,68 +136,347 @@ pub fn decrypt_secret(stored: &str) -> Result<String, String> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+mod win_autostart {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_BINARY,
+        REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
     };
 
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const STARTUP_APPROVED_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    const APP_COMPAT_LAYERS_SUBKEY: &str =
+        r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+    const VALUE_NAME: &str = "SnapTrans";
+    const TASK_NAME: &str = "SnapTransAutostart";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
-    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let value_name = to_wide("SnapTrans");
+    fn current_exe_normalized() -> Result<String, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+        let raw = exe.to_string_lossy();
+        let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        Ok(cleaned.to_string())
+    }
 
-    unsafe {
-        let mut hkey = HKEY::default();
-        let status = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            0,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        );
-        if status.is_err() {
-            return Err(format!("打开开机自启注册表项失败: {status:?}"));
+    fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+        let subkey_w = to_wide(subkey);
+        let value_w = to_wide(value_name);
+        let mut size: u32 = 0;
+
+        let probe = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut size),
+            )
+        };
+        if probe.is_err() || size < 2 {
+            return None;
         }
 
-        let res = if enabled {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("获取当前程序路径失败: {e}"))?;
-            let quoted = format!("\"{}\" --silent", exe.to_string_lossy());
-            let wide = to_wide(&quoted);
+        let mut buf = vec![0u16; (size as usize + 1) / 2];
+        let mut out_size = (buf.len() * 2) as u32;
+        let read = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                Some(&mut out_size),
+            )
+        };
+        if read.is_err() {
+            return None;
+        }
+
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    /// Windows 10/11 stores Task Manager startup disable state in `StartupApproved\Run`.
+    /// Byte 0 even (e.g. 0x02) = enabled; odd (e.g. 0x03) = disabled.
+    fn is_startup_approved_disabled() -> bool {
+        let subkey_w = to_wide(STARTUP_APPROVED_SUBKEY);
+        let value_w = to_wide(VALUE_NAME);
+        let mut buf = [0u8; 32];
+        let mut size = buf.len() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                RRF_RT_REG_BINARY,
+                None,
+                Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        status.is_ok() && size >= 1 && (buf[0] & 0x01) != 0
+    }
+
+    fn clear_startup_approved_entry(ensure_enabled: bool) {
+        let subkey_w = to_wide(STARTUP_APPROVED_SUBKEY);
+        let value_w = to_wide(VALUE_NAME);
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            let open = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            );
+            if open.is_err() {
+                return;
+            }
+
+            let del = RegDeleteValueW(hkey, PCWSTR(value_w.as_ptr()));
+            if ensure_enabled && (del.is_err() && is_startup_approved_disabled()) {
+                // Fallback: explicitly write the 12-byte Windows enabled marker (0x02 + 11 zero bytes)
+                let enabled_bytes: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                let _ = RegSetValueExW(
+                    hkey,
+                    PCWSTR(value_w.as_ptr()),
+                    0,
+                    REG_BINARY,
+                    Some(&enabled_bytes),
+                );
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    fn has_runasadmin_compat_flag(exe_path: &str) -> bool {
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            if let Some(flags) = read_reg_sz(root, APP_COMPAT_LAYERS_SUBKEY, exe_path) {
+                if flags.to_ascii_uppercase().contains("RUNASADMIN") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn run_schtasks(args: &[&str]) -> Result<(), String> {
+        let output = Command::new("schtasks.exe")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用 schtasks 失败: {e}"))?;
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            Err(if detail.is_empty() {
+                format!("schtasks 退出码 {:?}", output.status.code())
+            } else {
+                detail
+            })
+        }
+    }
+
+    fn create_scheduled_task(exe_path: &str, highest: bool) -> Result<(), String> {
+        let tr = format!("\"{exe_path}\" --silent");
+        let rl = if highest { "HIGHEST" } else { "LIMITED" };
+        run_schtasks(&[
+            "/Create",
+            "/TN",
+            TASK_NAME,
+            "/TR",
+            &tr,
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            rl,
+            "/F",
+        ])
+    }
+
+    fn delete_scheduled_task() {
+        let _ = run_schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]);
+    }
+
+    fn write_run_key(command: &str) -> Result<(), String> {
+        let subkey_w = to_wide(RUN_SUBKEY);
+        let value_w = to_wide(VALUE_NAME);
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if status.is_err() {
+                return Err(format!("打开开机自启注册表项失败: {status:?}"));
+            }
+
+            let wide = to_wide(command);
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             let set_status = RegSetValueExW(
                 hkey,
-                PCWSTR(value_name.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
                 0,
                 REG_SZ,
                 Some(bytes),
             );
+            let _ = RegCloseKey(hkey);
+
             if set_status.is_err() {
-                Err(format!("写入开机自启失败: {set_status:?}"))
-            } else {
+                return Err(format!("写入开机自启失败: {set_status:?}"));
+            }
+        }
+
+        clear_startup_approved_entry(true);
+
+        // Read-back verification to catch silent AV/security blocks
+        match read_reg_sz(HKEY_CURRENT_USER, RUN_SUBKEY, VALUE_NAME) {
+            Some(actual) if actual.eq_ignore_ascii_case(command) => {}
+            _ => return Err("开机自启注册表写入后校验失败（可能被安全软件拦截）".into()),
+        }
+
+        if is_startup_approved_disabled() {
+            return Err("系统启动管理器已禁用 SnapTrans，请在任务管理器「启动应用」中启用".into());
+        }
+
+        Ok(())
+    }
+
+    fn delete_run_key() {
+        let subkey_w = to_wide(RUN_SUBKEY);
+        let value_w = to_wide(VALUE_NAME);
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                let _ = RegDeleteValueW(hkey, PCWSTR(value_w.as_ptr()));
+                let _ = RegCloseKey(hkey);
+            }
+        }
+        clear_startup_approved_entry(false);
+    }
+
+    pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+        if !enabled {
+            delete_run_key();
+            delete_scheduled_task();
+            return Ok(());
+        }
+
+        let exe = current_exe_normalized()?;
+        let command = format!("\"{exe}\" --silent");
+
+        // Windows silently skips HKCU\...\Run entries for apps marked RUNASADMIN;
+        // use an ONLOGON Scheduled Task with HIGHEST privileges instead.
+        if has_runasadmin_compat_flag(&exe) {
+            match create_scheduled_task(&exe, true) {
+                Ok(()) => {
+                    delete_run_key();
+                    return Ok(());
+                }
+                Err(_) => {
+                    return Err(
+                        "检测到程序设置了「以管理员身份运行」，Windows 会静默拦截普通开机自启。请以管理员身份运行一次 SnapTrans 后重新勾选，或取消程序属性中的「以管理员身份运行」。"
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        match write_run_key(&command) {
+            Ok(()) => {
+                delete_scheduled_task();
                 Ok(())
             }
-        } else {
-            let _ = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
-            Ok(())
-        };
-
-        let _ = RegCloseKey(hkey);
-        res
+            Err(run_err) => {
+                // Fallback to per-user ONLOGON Scheduled Task if HKCU\Run is blocked by AV/policy
+                match create_scheduled_task(&exe, false) {
+                    Ok(()) => Ok(()),
+                    Err(task_err) => Err(format!(
+                        "设置开机自启失败（注册表：{run_err}；计划任务：{task_err}）"
+                    )),
+                }
+            }
+        }
     }
+
+    /// Reconciles the OS startup entry on boot so stale exe paths (after MSI/NSIS switch or move)
+    /// or disabled `StartupApproved\Run` flags are repaired automatically.
+    pub fn sync_launch_at_startup(enabled: bool) -> Result<(), String> {
+        if !enabled {
+            return Ok(());
+        }
+
+        let exe = current_exe_normalized()?;
+        let expected = format!("\"{exe}\" --silent");
+
+        // Fast path: standard HKCU\Run entry is already up to date and approved
+        if !has_runasadmin_compat_flag(&exe) && !is_startup_approved_disabled() {
+            if let Some(actual) = read_reg_sz(HKEY_CURRENT_USER, RUN_SUBKEY, VALUE_NAME) {
+                if actual.eq_ignore_ascii_case(&expected) {
+                    return Ok(());
+                }
+            }
+        }
+
+        set_launch_at_startup(true)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+    win_autostart::set_launch_at_startup(enabled)
+}
+
+#[cfg(target_os = "windows")]
+pub fn sync_launch_at_startup(enabled: bool) -> Result<(), String> {
+    win_autostart::sync_launch_at_startup(enabled)
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_launch_at_startup(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sync_launch_at_startup(_enabled: bool) -> Result<(), String> {
     Ok(())
 }

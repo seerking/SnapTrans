@@ -134,7 +134,10 @@ fn spawn_idle_watchdog(app: tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a == "--silent") {
+                return;
+            }
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
                 commands::show_main_window(&handle);
@@ -147,6 +150,7 @@ pub fn run() {
             let loaded = config::load_config(app.handle());
             let initial_shortcuts = loaded.shortcuts.clone();
             let initial_theme = loaded.theme_mode.clone();
+            let initial_launch_at_startup = loaded.launch_at_startup;
             let initial_hook_enabled = loaded.mouse_selection_translate
                 && loaded.selection_mode != SelectionMode::ShortcutOnly;
 
@@ -181,6 +185,12 @@ pub fn run() {
 
             tray::setup_tray(app.handle())?;
             commands::apply_window_theme(app.handle(), &initial_theme);
+
+            if initial_launch_at_startup {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = security::sync_launch_at_startup(true);
+                });
+            }
 
             let _ = shortcuts::reload_shortcuts(app.handle(), &initial_shortcuts);
             capture::uia::warm_up();
