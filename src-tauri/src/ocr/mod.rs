@@ -42,7 +42,10 @@ pub fn decode_png_to_bgra8(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), Stri
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("解析 PNG 图片失败: {e}"))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG 图片尺寸异常".to_string())?;
+    let mut buf = vec![0u8; buf_size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("读取 PNG 像素失败: {e}"))?;

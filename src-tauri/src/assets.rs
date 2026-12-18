@@ -99,7 +99,7 @@ pub fn verify_pinned_file(path: &Path, asset: &PinnedAsset) -> Result<(), String
         }
         hasher.update(&buf[..n]);
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if !digest.eq_ignore_ascii_case(asset.sha256_hex) {
         return Err(format!(
             "{} SHA-256 校验失败，下载内容与官方 {} 版本不一致，已拒绝安装，请切换下载源重试",
