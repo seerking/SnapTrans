@@ -109,8 +109,8 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
       hasUpdate: false,
-      currentVersion: "0.7.9",
-      latestVersion: "0.7.9",
+      currentVersion: "0.7.10",
+      latestVersion: "0.7.10",
       releaseNotes: "当前为浏览器预览模式",
       releaseUrl: "https://github.com/seerking/SnapTrans/releases",
     };
@@ -429,4 +429,11 @@ export async function subscribeRapidOcrStatus(
   return listen<RapidOcrStatus>("rapid_ocr:status", (event) => {
     handler(event.payload);
   });
+}
+
+export async function ocrImageBase64(imageBase64: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "【预览模式】已从图片提取示例文字";
+  }
+  return invoke<string>("ocr_image_base64", { imageBase64 });
 }

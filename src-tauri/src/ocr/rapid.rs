@@ -122,6 +122,8 @@ pub struct RapidOcrProgressEvent {
 #[derive(Debug, Deserialize)]
 struct RapidOcrTextItem {
     text: String,
+    #[serde(rename = "box", default)]
+    box_points: Option<[[f64; 2]; 4]>,
 }
 
 fn now_ms() -> u64 {
@@ -244,24 +246,33 @@ fn downscale_bgra8_if_needed(bgra: &[u8], w: u32, h: u32) -> (std::borrow::Cow<'
     (std::borrow::Cow::Owned(dst), nw, nh)
 }
 
-pub(crate) fn encode_bgra8_as_bmp_base64(bgra: &[u8], w: u32, h: u32) -> String {
+pub(crate) fn encode_bgra8_as_png_base64(bgra: &[u8], w: u32, h: u32) -> String {
+    if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return String::new();
+    }
     let (pixels, pw, ph) = downscale_bgra8_if_needed(bgra, w, h);
-    let pixel_bytes = pixels.len() as u32;
-    let file_size = 54u32.saturating_add(pixel_bytes);
-    let mut buf = Vec::with_capacity(54 + pixels.len());
-    let mut header = [0u8; 54];
-    header[0..2].copy_from_slice(b"BM");
-    header[2..6].copy_from_slice(&file_size.to_le_bytes());
-    header[10..14].copy_from_slice(&54u32.to_le_bytes());
-    header[14..18].copy_from_slice(&40u32.to_le_bytes());
-    header[18..22].copy_from_slice(&(pw as i32).to_le_bytes());
-    header[22..26].copy_from_slice(&(-(ph as i32)).to_le_bytes());
-    header[26..28].copy_from_slice(&1u16.to_le_bytes());
-    header[28..30].copy_from_slice(&32u16.to_le_bytes());
-    header[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
-    buf.extend_from_slice(&header);
-    buf.extend_from_slice(&pixels);
-    encode_base64(&buf)
+    let mut rgb = Vec::with_capacity((pw as usize) * (ph as usize) * 3);
+    for px in pixels.chunks_exact(4) {
+        // BGRA -> opaque RGB (ignores GDI BitBlt alpha=0)
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
+    }
+
+    let mut png_buf = Vec::with_capacity((rgb.len() / 4).max(1024));
+    {
+        let mut encoder = png::Encoder::new(&mut png_buf, pw, ph);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let Ok(mut writer) = encoder.write_header() else {
+            return String::new();
+        };
+        if writer.write_image_data(&rgb).is_err() {
+            return String::new();
+        }
+    }
+    encode_base64(&png_buf)
 }
 
 fn should_join_hyphen(merged: &str, next_line: &str) -> bool {
@@ -700,7 +711,7 @@ impl RapidOcrManager {
         }
     }
 
-    /// Blocking recognition call (intended to run inside `spawn_blocking`) with strict timeout.
+    /// Blocking recognition call for raw BGRA8 pixels (encodes as opaque RGB PNG).
     pub fn recognize_bgra8_blocking(
         &self,
         app: &AppHandle,
@@ -708,14 +719,35 @@ impl RapidOcrManager {
         width: u32,
         height: u32,
     ) -> Result<String, String> {
+        let b64 = encode_bgra8_as_png_base64(bgra, width, height);
+        if b64.is_empty() {
+            return Err("选区图像编码失败".into());
+        }
+        self.recognize_base64_blocking(app, &b64)
+    }
+
+    /// Blocking recognition call for Base64-encoded PNG/JPEG/BMP/WebP image data.
+    pub fn recognize_base64_blocking(
+        &self,
+        app: &AppHandle,
+        image_base64: &str,
+    ) -> Result<String, String> {
         let root = rapid_root_dir(app)?;
         let exe = find_rapid_exe(&root).ok_or_else(|| "RapidOCR 尚未安装".to_string())?;
 
-        let b64 = encode_bgra8_as_bmp_base64(bgra, width, height);
+        let clean_b64 = match image_base64.find(',') {
+            Some(idx) if image_base64[..idx].contains("base64") => &image_base64[idx + 1..],
+            _ => image_base64,
+        }
+        .trim();
+        if clean_b64.is_empty() {
+            return Err("图片数据为空".into());
+        }
+
         // Build JSON directly without an extra serde_json::Value clone
-        let mut payload = String::with_capacity(b64.len() + 24);
+        let mut payload = String::with_capacity(clean_b64.len() + 24);
         payload.push_str(r#"{"image_base64":""#);
-        payload.push_str(&b64);
+        payload.push_str(clean_b64);
         payload.push_str(r#""}"#);
 
         let mut spawned_now = false;
@@ -797,24 +829,44 @@ impl RapidOcrManager {
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
 
-                let mut merged = String::new();
-                for item in items {
+                let mut blocks: Vec<crate::ocr::layout::OcrTextBlock> = Vec::new();
+                let mut all_have_box = !items.is_empty();
+                for item in &items {
                     let cleaned = item.text.trim();
                     if cleaned.is_empty() {
                         continue;
                     }
-                    if should_join_hyphen(&merged, cleaned) {
-                        merged.pop();
-                        merged.push_str(cleaned);
+                    if let Some(quad) = item.box_points {
+                        blocks.push(crate::ocr::layout::OcrTextBlock::from_quad(
+                            cleaned.to_string(),
+                            quad,
+                        ));
                     } else {
-                        if !merged.is_empty() {
-                            merged.push('\n');
-                        }
-                        merged.push_str(cleaned);
+                        all_have_box = false;
                     }
                 }
 
-                Ok(merged)
+                if all_have_box && !blocks.is_empty() {
+                    Ok(crate::ocr::layout::merge_text_blocks(&blocks))
+                } else {
+                    let mut merged = String::new();
+                    for item in items {
+                        let cleaned = item.text.trim();
+                        if cleaned.is_empty() {
+                            continue;
+                        }
+                        if should_join_hyphen(&merged, cleaned) {
+                            merged.pop();
+                            merged.push_str(cleaned);
+                        } else {
+                            if !merged.is_empty() {
+                                merged.push('\n');
+                            }
+                            merged.push_str(cleaned);
+                        }
+                    }
+                    Ok(merged)
+                }
             }
         };
 

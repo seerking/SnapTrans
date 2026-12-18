@@ -1,7 +1,94 @@
+pub mod layout;
 pub mod rapid;
 pub mod remote;
 
 /// OCR module: primary offline RapidOCR (PP-OCR ONNX) with zero-dependency Windows.Media.Ocr fallback.
+
+/// Decodes a Base64 string (stripping optional `data:image/...;base64,` prefix and whitespace).
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let raw = match input.find(",") {
+        Some(idx) if input[..idx].contains("base64") => &input[idx + 1..],
+        _ => input,
+    };
+    let mut out = Vec::with_capacity((raw.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for &b in raw.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err("无效的 Base64 图片数据".into()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a PNG byte buffer into opaque top-down BGRA8 pixels `(pixels, width, height)`.
+pub fn decode_png_to_bgra8(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("解析 PNG 图片失败: {e}"))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("读取 PNG 像素失败: {e}"))?;
+    let samples = &buf[..info.buffer_size()];
+    let w = info.width;
+    let h = info.height;
+    let pixel_count = (w as usize).saturating_mul(h as usize);
+    let mut bgra = Vec::with_capacity(pixel_count * 4);
+
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for px in samples.chunks_exact(4) {
+                // Composite onto white background so transparent PNG text remains readable
+                let a = px[3] as u32;
+                let inv = 255 - a;
+                let r = ((px[0] as u32 * a + 255 * inv) / 255) as u8;
+                let g = ((px[1] as u32 * a + 255 * inv) / 255) as u8;
+                let b = ((px[2] as u32 * a + 255 * inv) / 255) as u8;
+                bgra.extend_from_slice(&[b, g, r, 0xFF]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in samples.chunks_exact(3) {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in samples.chunks_exact(2) {
+                let a = px[1] as u32;
+                let inv = 255 - a;
+                let v = ((px[0] as u32 * a + 255 * inv) / 255) as u8;
+                bgra.extend_from_slice(&[v, v, v, 0xFF]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &v in samples {
+                bgra.extend_from_slice(&[v, v, v, 0xFF]);
+            }
+        }
+        other => {
+            return Err(format!("不支持的 PNG 色彩格式: {other:?}"));
+        }
+    }
+
+    Ok((bgra, w, h))
+}
 
 #[cfg(target_os = "windows")]
 fn is_cjk(c: char) -> bool {
@@ -169,22 +256,61 @@ pub fn recognize_windows_bgra8(bgra: &[u8], width: u32, height: u32) -> Result<S
         .map_err(|e| format!("等待 OCR 结果失败: {e}"))?;
 
     if let Ok(lines) = result.Lines() {
-        let mut merged = String::new();
+        let mut blocks: Vec<layout::OcrTextBlock> = Vec::new();
+        let mut fallback_lines: Vec<String> = Vec::new();
+        let mut all_have_bbox = true;
+
         for line in lines {
             if let Ok(raw) = line.Text() {
                 let cleaned = clean_ocr_line(&raw.to_string());
                 if cleaned.is_empty() {
                     continue;
                 }
-                if should_join_hyphen(&merged, &cleaned) {
-                    merged.pop();
-                    merged.push_str(&cleaned);
-                } else {
-                    if !merged.is_empty() {
-                        merged.push('\n');
+                fallback_lines.push(cleaned.clone());
+
+                let mut x0 = f64::INFINITY;
+                let mut y0 = f64::INFINITY;
+                let mut x1 = f64::NEG_INFINITY;
+                let mut y1 = f64::NEG_INFINITY;
+                if let Ok(words) = line.Words() {
+                    for word in words {
+                        if let Ok(rect) = word.BoundingRect() {
+                            let rx0 = rect.X as f64;
+                            let ry0 = rect.Y as f64;
+                            let rx1 = (rect.X + rect.Width) as f64;
+                            let ry1 = (rect.Y + rect.Height) as f64;
+                            x0 = x0.min(rx0);
+                            y0 = y0.min(ry0);
+                            x1 = x1.max(rx1);
+                            y1 = y1.max(ry1);
+                        }
                     }
-                    merged.push_str(&cleaned);
                 }
+                if x0.is_finite() && y0.is_finite() && x1 > x0 && y1 > y0 {
+                    blocks.push(layout::OcrTextBlock::from_bbox(cleaned, x0, y0, x1, y1));
+                } else {
+                    all_have_bbox = false;
+                }
+            }
+        }
+
+        if all_have_bbox && !blocks.is_empty() {
+            let merged = layout::merge_text_blocks(&blocks);
+            if !merged.is_empty() {
+                return Ok(merged);
+            }
+        }
+
+        let mut merged = String::new();
+        for cleaned in fallback_lines {
+            if should_join_hyphen(&merged, &cleaned) {
+                merged.pop();
+                merged.push_str(&cleaned);
+            } else {
+                if !merged.is_empty() {
+                    merged.push('\n');
+                }
+                merged.push_str(&cleaned);
             }
         }
         if !merged.is_empty() {

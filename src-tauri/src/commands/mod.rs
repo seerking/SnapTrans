@@ -888,9 +888,12 @@ pub async fn run_ocr_on_capture(
                             .recognize_bgra8_blocking(&app_for_ocr, &cropped, cw, ch)
                         {
                             Ok(text) => return Ok(text),
-                            Err(_) => {
+                            Err(rapid_err) => {
+                                eprintln!("RapidOCR failed, falling back to Windows OCR: {rapid_err}");
                                 // Seamless fallback to built-in Windows OCR if RapidOCR fails
-                                return ocr::recognize_windows_bgra8(&cropped, cw, ch);
+                                return ocr::recognize_windows_bgra8(&cropped, cw, ch).map_err(
+                                    |win_err| format!("{rapid_err}；Windows OCR 兜底失败: {win_err}"),
+                                );
                             }
                         }
                     }
@@ -1502,4 +1505,72 @@ pub async fn test_remote_ocr(
         }
     }
     ocr::remote::test_connection(&base_url, &api_key).await
+}
+
+/// Extracts text from a Base64-encoded PNG image (pasted, dragged, or chosen from disk)
+/// using the user's configured OCR engine with automatic local fallback.
+#[tauri::command]
+pub async fn ocr_image_base64(app: AppHandle, image_base64: String) -> Result<String, String> {
+    let (preferred_engine, remote_url, remote_key) = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .map(|c| {
+            (
+                c.ocr_engine.clone(),
+                c.ocr_remote_url.clone(),
+                c.ocr_remote_key.clone(),
+            )
+        })
+        .unwrap_or_else(|_| (OcrEngineKind::default(), String::new(), String::new()));
+
+    let mut primary_err: Option<String> = None;
+
+    if preferred_engine == OcrEngineKind::RemoteOcr {
+        match ocr::remote::recognize_base64(&remote_url, &remote_key, &image_base64).await {
+            Ok(text) => return Ok(text),
+            Err(err) => {
+                eprintln!("Remote OCR failed on image, falling back to local OCR: {err}");
+                primary_err = Some(err);
+            }
+        }
+    }
+
+    let app_for_ocr = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let st = app_for_ocr.state::<AppState>();
+        let mut rapid_err: Option<String> = None;
+
+        if (preferred_engine == OcrEngineKind::RapidOcr
+            || preferred_engine == OcrEngineKind::RemoteOcr)
+            && !st.updating.load(Ordering::SeqCst)
+            && st.rapid_ocr.is_installed(&app_for_ocr)
+        {
+            match st
+                .rapid_ocr
+                .recognize_base64_blocking(&app_for_ocr, &image_base64)
+            {
+                Ok(text) => return Ok(text),
+                Err(err) => {
+                    eprintln!("RapidOCR failed on image, falling back to Windows OCR: {err}");
+                    rapid_err = Some(err);
+                }
+            }
+        }
+
+        let png_bytes = ocr::decode_base64(&image_base64)?;
+        let (bgra, w, h) = ocr::decode_png_to_bgra8(&png_bytes)?;
+        match ocr::recognize_windows_bgra8(&bgra, w, h) {
+            Ok(text) => Ok(text),
+            Err(win_err) => {
+                if let Some(err) = rapid_err.or(primary_err) {
+                    Err(format!("{err}；Windows OCR 兜底失败: {win_err}"))
+                } else {
+                    Err(win_err)
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("图片 OCR 线程异常: {e}"))?
 }

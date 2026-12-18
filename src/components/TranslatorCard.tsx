@@ -11,6 +11,7 @@ import {
   Cpu,
   Eraser,
   History,
+  ImagePlus,
   Loader2,
   Pin,
   PinOff,
@@ -37,11 +38,55 @@ import { useAppStore } from "../store/useAppStore";
 import { LANGUAGES } from "../types/translator";
 import {
   hideCurrentWindow,
+  ocrImageBase64,
   pasteTextToActiveWindow,
+  setAutoHideSuspended,
   startScreenshotCapture,
   writeClipboardText,
 } from "../services/tauri";
 import { isLocalProviderUrl, unwrapOcrLines } from "../utils/format";
+
+const MAX_UPLOAD_OCR_DIM = 2400;
+
+async function imageBlobToPngBase64(blob: Blob): Promise<string> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("无法解析该图片格式"));
+      el.src = url;
+    });
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    if (!natW || !natH) {
+      throw new Error("图片尺寸无效");
+    }
+    const scale =
+      natW > MAX_UPLOAD_OCR_DIM || natH > MAX_UPLOAD_OCR_DIM
+        ? MAX_UPLOAD_OCR_DIM / Math.max(natW, natH)
+        : 1;
+    const w = Math.max(1, Math.round(natW * scale));
+    const h = Math.max(1, Math.round(natH * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("无法创建图像画布");
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+
+    const dataUrl = canvas.toDataURL("image/png");
+    const commaIdx = dataUrl.indexOf(",");
+    return commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
 
 function guessSpeechLang(text: string, hint?: string | null): string {
   // Check Japanese kana and Korean Hangul BEFORE Han characters so Kanji-heavy Japanese uses ja-JP
@@ -135,10 +180,38 @@ export function TranslatorCard() {
   );
   const [historyQuery, setHistoryQuery] = useState("");
   const [refineInput, setRefineInput] = useState("");
+  const [isExtractingImage, setIsExtractingImage] = useState(false);
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
 
   const activeUtterRef = useRef<SpeechSynthesisUtterance | null>(null);
   const copiedTargetTimerRef = useRef<number | null>(null);
   const copiedSourceTimerRef = useRef<number | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const fileDialogOpenRef = useRef(false);
+
+  const handleExtractImage = async (blob: Blob) => {
+    setErrorMessage(null);
+    setIsExtractingImage(true);
+    try {
+      const pngBase64 = await imageBlobToPngBase64(blob);
+      const extracted = await ocrImageBase64(pngBase64);
+      const trimmed = extracted.trim();
+      if (!trimmed) {
+        setErrorMessage("未在图片中识别到文字");
+        return;
+      }
+      setSourceText(trimmed);
+      void translate(trimmed, true);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExtractingImage(false);
+    }
+  };
+
+  const handleExtractImageRef = useRef(handleExtractImage);
+  handleExtractImageRef.current = handleExtractImage;
 
   const stopSpeech = () => {
     activeUtterRef.current = null;
@@ -151,6 +224,26 @@ export function TranslatorCard() {
   useEffect(() => {
     const onVisibility = () => {
       if (document.hidden) stopSpeech();
+    };
+    const onWindowFocus = () => {
+      if (fileDialogOpenRef.current) {
+        fileDialogOpenRef.current = false;
+        void setAutoHideSuspended(false);
+      }
+    };
+    const onPasteGlobal = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const blob = item.getAsFile();
+          if (blob) {
+            e.preventDefault();
+            void handleExtractImageRef.current(blob);
+            return;
+          }
+        }
+      }
     };
     const onKeyDownGlobal = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "KeyC") {
@@ -173,10 +266,18 @@ export function TranslatorCard() {
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("paste", onPasteGlobal);
     window.addEventListener("keydown", onKeyDownGlobal);
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("paste", onPasteGlobal);
       window.removeEventListener("keydown", onKeyDownGlobal);
+      if (fileDialogOpenRef.current) {
+        fileDialogOpenRef.current = false;
+        void setAutoHideSuspended(false);
+      }
       stopSpeech();
       if (copiedTargetTimerRef.current) {
         window.clearTimeout(copiedTargetTimerRef.current);
@@ -309,8 +410,81 @@ export function TranslatorCard() {
     });
   };
 
+  const openImagePicker = () => {
+    fileDialogOpenRef.current = true;
+    void setAutoHideSuspended(true);
+    imageInputRef.current?.click();
+  };
+
+  const handleImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    fileDialogOpenRef.current = false;
+    void setAutoHideSuspended(false);
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) {
+      void handleExtractImage(file);
+    }
+  };
+
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setIsDraggingImage(true);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsDraggingImage(false);
+      }
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingImage(false);
+    const files = Array.from(e.dataTransfer.files);
+    const imgFile = files.find((f) => f.type.startsWith("image/"));
+    if (imgFile) {
+      void handleExtractImage(imgFile);
+    } else if (files.length > 0) {
+      setErrorMessage("请拖入常见图片文件（PNG / JPG / WebP / BMP）");
+    }
+  };
+
   return (
-    <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-2xl dark:border-slate-700/80 dark:bg-slate-900">
+    <div
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="relative flex h-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-2xl dark:border-slate-700/80 dark:bg-slate-900"
+    >
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleImageFileChange}
+        className="hidden"
+      />
+      {isDraggingImage && (
+        <div className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-sky-400 bg-sky-50/90 text-sky-700 backdrop-blur-xs dark:border-sky-500 dark:bg-slate-900/90 dark:text-sky-300">
+          <ImagePlus className="h-8 w-8" />
+          <span className="text-sm font-medium">松手提取图片文字并翻译</span>
+        </div>
+      )}
       {/* Draggable Title Bar */}
       <header
         data-tauri-drag-region
@@ -365,6 +539,21 @@ export function TranslatorCard() {
               </button>
             </div>
           )}
+
+          <button
+            type="button"
+            disabled={isExtractingImage}
+            onClick={openImagePicker}
+            aria-label="从图片提取文字"
+            title="选择图片提取文字（也支持 Ctrl+V 粘贴或拖入图片）"
+            className="rounded-lg p-1.5 text-slate-500 transition hover:bg-sky-50 hover:text-sky-600 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-400"
+          >
+            {isExtractingImage ? (
+              <Loader2 className="h-4 w-4 animate-spin text-sky-500" />
+            ) : (
+              <ImagePlus className="h-4 w-4" />
+            )}
+          </button>
 
           <button
             type="button"
@@ -541,12 +730,18 @@ export function TranslatorCard() {
             onChange={(e) => setSourceText(e.target.value)}
             onKeyDown={handleKeyDown}
             rows={4}
-            placeholder={`输入或粘贴文本，或按 ${config.shortcuts.screenshot || "快捷键"} 截图 OCR / 划词翻译...`}
+            placeholder={`输入或粘贴文本/图片、拖入图片文件，或按 ${config.shortcuts.screenshot || "快捷键"} 截图 OCR...`}
             className="max-h-36 w-full resize-none bg-transparent text-sm leading-relaxed text-slate-800 placeholder:text-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-500"
           />
           <div className="mt-1.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1">
-              {sourceText && (
+              {isExtractingImage && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-600 dark:bg-sky-500/15 dark:text-sky-300">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  正在识别图片文字...
+                </span>
+              )}
+              {!isExtractingImage && sourceText && (
                 <>
                   <button
                     type="button"
@@ -591,9 +786,9 @@ export function TranslatorCard() {
                   </button>
                 </>
               )}
-              {!sourceText && (
+              {!isExtractingImage && !sourceText && (
                 <span className="text-[11px] text-slate-400">
-                  Ctrl + Enter 立即翻译
+                  Ctrl + Enter 翻译 · Ctrl + V 粘贴图片提字
                 </span>
               )}
             </div>
