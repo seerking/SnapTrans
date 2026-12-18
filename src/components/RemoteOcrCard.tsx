@@ -96,7 +96,19 @@ export function RemoteOcrCard() {
             </h2>
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            截图会上传到你的服务器做识别，文字不出设备外的请用本地 RapidOCR
+            截图会上传到下方服务器
+            {(() => {
+              try {
+                return `（${new URL(urlDraft.trim() || ocrRemoteUrl).host}）`;
+              } catch {
+                return "";
+              }
+            })()}
+            做识别
+            {(urlDraft.trim() || ocrRemoteUrl).includes("ocr.0910.men")
+              ? "，当前为默认第三方服务器，并非本机"
+              : ""}
+            ；不想让图片离开设备请用本地 RapidOCR。公网地址必须使用 https。
           </p>
         </div>
       </div>

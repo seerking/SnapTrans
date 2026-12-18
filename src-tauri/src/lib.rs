@@ -1,3 +1,4 @@
+mod assets;
 mod capture;
 mod commands;
 mod config;

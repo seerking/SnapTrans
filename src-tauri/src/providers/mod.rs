@@ -1,3 +1,4 @@
+use crate::assets::validate_remote_endpoint;
 use crate::commands::AppState;
 use crate::config::{ProviderConfig, ProviderKind, QuickAction};
 use futures_util::StreamExt;
@@ -146,6 +147,16 @@ fn target_lang_en_name(code: &str) -> &'static str {
     }
 }
 
+/// Rejects plaintext-HTTP public endpoints (and malformed URLs) before an
+/// API key or user text leaves the machine. Local Hunyuan talks to its own
+/// loopback sidecar and is exempt.
+fn validate_provider_endpoint(provider: &ProviderConfig) -> Result<(), String> {
+    match provider.kind {
+        ProviderKind::LocalHunyuan => Ok(()),
+        _ => validate_remote_endpoint(&provider.base_url, "翻译接口"),
+    }
+}
+
 pub async fn translate_stream(
     app: AppHandle,
     provider: ProviderConfig,
@@ -154,6 +165,18 @@ pub async fn translate_stream(
     source_lang: String,
     target_lang: String,
 ) {
+    if let Err(err) = validate_provider_endpoint(&provider) {
+        emit_chunk(
+            &app,
+            TranslateChunkEvent {
+                request_id,
+                delta: String::new(),
+                done: true,
+                error: Some(err),
+            },
+        );
+        return;
+    }
     let result = match provider.kind {
         ProviderKind::OpenaiCompatible => {
             translate_openai_stream(&app, &provider, &request_id, &text, &source_lang, &target_lang)
@@ -189,6 +212,18 @@ pub async fn refine_stream(
     instruction: String,
     target_lang: String,
 ) {
+    if let Err(err) = validate_provider_endpoint(&provider) {
+        emit_chunk(
+            &app,
+            TranslateChunkEvent {
+                request_id,
+                delta: String::new(),
+                done: true,
+                error: Some(err),
+            },
+        );
+        return;
+    }
     let result = match provider.kind {
         ProviderKind::OpenaiCompatible => {
             refine_openai_stream(
@@ -279,6 +314,18 @@ pub async fn run_action_stream(
     action: QuickAction,
     target_lang: String,
 ) {
+    if let Err(err) = validate_provider_endpoint(&provider) {
+        emit_chunk(
+            &app,
+            TranslateChunkEvent {
+                request_id,
+                delta: String::new(),
+                done: true,
+                error: Some(err),
+            },
+        );
+        return;
+    }
     let result = match provider.kind {
         ProviderKind::OpenaiCompatible => {
             let endpoint = format!(
@@ -391,6 +438,7 @@ pub async fn translate_collect(
     source_lang: &str,
     target_lang: &str,
 ) -> Result<String, String> {
+    validate_provider_endpoint(provider)?;
     match provider.kind {
         ProviderKind::OpenaiCompatible => {
             let endpoint = format!(
@@ -1023,6 +1071,7 @@ async fn translate_deepl(
 
 /// Quick connectivity & credential check for OpenAI-compatible and DeepL providers.
 pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String> {
+    validate_provider_endpoint(provider)?;
     let start = std::time::Instant::now();
 
     match provider.kind {

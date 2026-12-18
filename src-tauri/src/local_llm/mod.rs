@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::TcpListener;
@@ -12,16 +12,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
+use crate::assets::{verify_pinned_file, HUNYUAN_MODEL, LLAMA_CPP};
 use crate::providers::{shared_http_client, shared_local_client};
 
 const MODEL_FILENAME: &str = "HY-MT1.5-1.8B-Q4_K_M.gguf";
 const MODEL_MIN_VALID_BYTES: u64 = 500_000_000;
-const MODEL_URL_HF_MIRROR: &str =
-    "https://hf-mirror.com/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q4_K_M.gguf";
-const MODEL_URL_HUGGINGFACE: &str =
-    "https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q4_K_M.gguf";
-const LLAMA_CPP_RELEASES_API: &str =
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
 const IDLE_SHUTDOWN_MS: u64 = 10 * 60 * 1000; // 10 minutes
 
 pub struct LocalLlmManager {
@@ -135,17 +130,6 @@ pub struct LocalLlmProgressEvent {
     pub total: u64,
     pub percent: u8,
     pub message: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GitHubReleaseItem {
-    assets: Vec<GitHubReleaseAsset>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GitHubReleaseAsset {
-    name: String,
-    browser_download_url: String,
 }
 
 fn now_ms() -> u64 {
@@ -407,40 +391,6 @@ fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> Result<(), String>
     Ok(())
 }
 
-async fn find_llama_windows_cpu_zip(client: &Client) -> Result<String, String> {
-    let resp = client
-        .get(LLAMA_CPP_RELEASES_API)
-        .timeout(Duration::from_secs(20))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("查询 llama.cpp 发布列表失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!(
-            "查询 llama.cpp 发布列表失败 (HTTP {})，请稍后重试或检查网络",
-            resp.status()
-        ));
-    }
-
-    let releases: Vec<GitHubReleaseItem> = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 llama.cpp 发布列表失败: {e}"))?;
-
-    for rel in releases {
-        if let Some(asset) = rel
-            .assets
-            .into_iter()
-            .find(|a| a.name.ends_with("bin-win-cpu-x64.zip"))
-        {
-            return Ok(asset.browser_download_url);
-        }
-    }
-
-    Err("未在 llama.cpp Releases 中找到 Windows x64 CPU 推理引擎包".into())
-}
-
 struct DownloadFlagGuard<'a>(&'a AtomicBool);
 impl Drop for DownloadFlagGuard<'_> {
     fn drop(&mut self) {
@@ -576,40 +526,45 @@ impl LocalLlmManager {
 
         let exe_path = server_exe_path(app)?;
         if !exe_path.exists() {
-            emit_progress(app, "runtime", 0, 0, "正在获取 llama.cpp 推理引擎地址...");
-            let zip_url = find_llama_windows_cpu_zip(client).await?;
+            // Pinned llama.cpp build; mirror bytes are accepted only if they
+            // match the SHA-256 compiled into the app (see crate::assets).
             let zip_path = runtime_dir(app)?.join("llama-win-cpu-x64.zip");
 
             let mut downloaded_ok = false;
             if mirror != "huggingface" {
-                let proxied = format!("https://gh-proxy.com/{zip_url}");
-                if download_file_with_resume(
-                    app,
-                    client,
-                    &proxied,
-                    &zip_path,
-                    "runtime",
-                    "llama.cpp 推理引擎 (国内加速)",
-                )
-                .await
-                .is_ok()
-                    && is_valid_zip(&zip_path)
-                {
-                    downloaded_ok = true;
-                } else {
-                    let _ = fs::remove_file(&zip_path);
+                if let Some(mirror_url) = LLAMA_CPP.mirror_url {
+                    if download_file_with_resume(
+                        app,
+                        client,
+                        mirror_url,
+                        &zip_path,
+                        "runtime",
+                        "llama.cpp 推理引擎 (国内加速)",
+                    )
+                    .await
+                    .is_ok()
+                        && verify_pinned_file(&zip_path, &LLAMA_CPP).is_ok()
+                    {
+                        downloaded_ok = true;
+                    } else {
+                        let _ = fs::remove_file(&zip_path);
+                    }
                 }
             }
             if !downloaded_ok {
                 download_file_with_resume(
                     app,
                     client,
-                    &zip_url,
+                    LLAMA_CPP.url,
                     &zip_path,
                     "runtime",
                     "llama.cpp 推理引擎",
                 )
                 .await?;
+                if let Err(e) = verify_pinned_file(&zip_path, &LLAMA_CPP) {
+                    let _ = fs::remove_file(&zip_path);
+                    return Err(e);
+                }
             }
 
             emit_progress(app, "extracting", 100, 100, "正在解压推理引擎...");
@@ -622,10 +577,17 @@ impl LocalLlmManager {
         }
 
         let model_path = model_file_path(app)?;
-        if !is_valid_gguf(&model_path) {
+        // An existing model must match the pinned digest too; a same-size
+        // tampered/corrupted file is re-downloaded instead of being loaded.
+        let model_verified =
+            is_valid_gguf(&model_path) && verify_pinned_file(&model_path, &HUNYUAN_MODEL).is_ok();
+        if !model_verified {
+            if model_path.exists() {
+                let _ = fs::remove_file(&model_path);
+            }
             let model_url = match mirror {
-                "huggingface" => MODEL_URL_HUGGINGFACE,
-                _ => MODEL_URL_HF_MIRROR,
+                "huggingface" => HUNYUAN_MODEL.url,
+                _ => HUNYUAN_MODEL.mirror_url.unwrap_or(HUNYUAN_MODEL.url),
             };
             download_file_with_resume(
                 app,
@@ -637,6 +599,10 @@ impl LocalLlmManager {
             )
             .await?;
 
+            if let Err(e) = verify_pinned_file(&model_path, &HUNYUAN_MODEL) {
+                let _ = fs::remove_file(&model_path);
+                return Err(e);
+            }
             if !is_valid_gguf(&model_path) {
                 let _ = fs::remove_file(&model_path);
                 return Err("下载的模型文件校验失败（非有效 GGUF），请重试".into());

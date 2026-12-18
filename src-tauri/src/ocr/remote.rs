@@ -2,6 +2,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+use crate::assets::validate_remote_endpoint;
 use crate::ocr::rapid::encode_bgra8_as_png_base64;
 use crate::providers::shared_http_client;
 
@@ -16,9 +17,7 @@ struct RemoteOcrResponse {
 
 async fn post_ocr_base64(base_url: &str, key: &str, image_base64: &str) -> Result<String, String> {
     let trimmed_url = base_url.trim().trim_end_matches('/');
-    if trimmed_url.is_empty() {
-        return Err("未配置远程 OCR 服务器地址".into());
-    }
+    validate_remote_endpoint(trimmed_url, "远程 OCR 服务器")?;
     let trimmed_key = key.trim();
     if trimmed_key.is_empty() {
         return Err("未配置远程 OCR Token".into());
