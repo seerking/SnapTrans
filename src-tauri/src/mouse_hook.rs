@@ -28,7 +28,7 @@ mod win_hook {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetCursorInfo, GetMessageW, LoadCursorW, PeekMessageW,
         PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, CURSORINFO,
-        CURSOR_SHOWING, HHOOK, IDC_IBEAM, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_MOUSE_LL,
+        CURSOR_SHOWING, IDC_IBEAM, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_MOUSE_LL,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN,
     };
 
@@ -123,7 +123,7 @@ mod win_hook {
                 }
             }
         }
-        CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+        CallNextHookEx(None, code, wparam, lparam)
     }
 
     pub fn ensure_consumer_started(app: AppHandle) {

@@ -163,7 +163,8 @@ pub fn get_virtual_screen_bounds() -> VirtualScreenBounds {
 pub fn enumerate_visible_windows(bounds: VirtualScreenBounds) -> Vec<CaptureRect> {
     use std::ffi::c_void;
     use std::mem::size_of;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
@@ -265,7 +266,8 @@ pub fn enumerate_visible_windows(bounds: VirtualScreenBounds) -> Vec<CaptureRect
 #[cfg(target_os = "windows")]
 pub fn enumerate_monitors(bounds: VirtualScreenBounds) -> Vec<MonitorRect> {
     use std::mem::size_of;
-    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     };
@@ -314,7 +316,7 @@ pub fn enumerate_monitors(bounds: VirtualScreenBounds) -> Vec<MonitorRect> {
 
     unsafe {
         let _ = EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(mon_proc),
             LPARAM(&mut ctx as *mut MonCtx as isize),
@@ -348,7 +350,7 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
         if screen_dc.is_invalid() {
             return Err("GetDC 失败".into());
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         if mem_dc.is_invalid() {
             ReleaseDC(None, screen_dc);
             return Err("CreateCompatibleDC 失败".into());
@@ -368,7 +370,7 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
         };
 
         let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
+        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
         let Ok(dib) = dib else {
             let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
@@ -376,16 +378,16 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
         };
         if dib.is_invalid() || bits_ptr.is_null() {
             if !dib.is_invalid() {
-                let _ = DeleteObject(dib);
+                let _ = DeleteObject(dib.into());
             }
             let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
             return Err("CreateDIBSection 返回空指针".into());
         }
 
-        let old_obj = SelectObject(mem_dc, dib);
+        let old_obj = SelectObject(mem_dc, dib.into());
         if old_obj.is_invalid() {
-            let _ = DeleteObject(dib);
+            let _ = DeleteObject(dib.into());
             let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
             return Err("SelectObject 失败".into());
@@ -397,7 +399,7 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
             0,
             width,
             height,
-            screen_dc,
+            Some(screen_dc),
             bounds.x,
             bounds.y,
             SRCCOPY,
@@ -415,7 +417,7 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
         };
 
         SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(dib);
+        let _ = DeleteObject(dib.into());
         let _ = DeleteDC(mem_dc);
         ReleaseDC(None, screen_dc);
 
@@ -462,7 +464,7 @@ pub fn copy_bgra8_to_clipboard(bgra: &[u8], width: u32, height: u32) -> Result<(
             .map_err(|e| format!("分配剪贴板内存失败: {e}"))?;
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(Some(hmem));
             return Err("锁定剪贴板内存失败".into());
         }
 
@@ -493,15 +495,15 @@ pub fn copy_bgra8_to_clipboard(bgra: &[u8], width: u32, height: u32) -> Result<(
         let _ = GlobalUnlock(hmem);
 
         if OpenClipboard(None).is_err() {
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(Some(hmem));
             return Err("打开剪贴板失败".into());
         }
         let _ = EmptyClipboard();
-        let set_res = SetClipboardData(CF_DIB, HANDLE(hmem.0));
+        let set_res = SetClipboardData(CF_DIB, Some(HANDLE(hmem.0)));
         let _ = CloseClipboard();
 
         if set_res.is_err() {
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(Some(hmem));
             return Err("写入图片到剪贴板失败".into());
         }
     }

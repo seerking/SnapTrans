@@ -70,7 +70,7 @@ pub fn encrypt_secret(plain: &str) -> Result<String, String> {
     let cipher = unsafe {
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
         let hex = bytes_to_hex(slice);
-        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut _)));
         hex
     };
 
@@ -124,7 +124,7 @@ pub fn decrypt_secret(stored: &str) -> Result<String, String> {
         let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
         let plain = String::from_utf8_lossy(slice).to_string();
         zeroize_bytes(slice);
-        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut _)));
         Ok(plain)
     }
 }
@@ -243,7 +243,7 @@ mod win_autostart {
             let open = RegOpenKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey_w.as_ptr()),
-                0,
+                None,
                 KEY_SET_VALUE,
                 &mut hkey,
             );
@@ -258,7 +258,7 @@ mod win_autostart {
                 let _ = RegSetValueExW(
                     hkey,
                     PCWSTR(value_w.as_ptr()),
-                    0,
+                    None,
                     REG_BINARY,
                     Some(&enabled_bytes),
                 );
@@ -329,7 +329,7 @@ mod win_autostart {
             let status = RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey_w.as_ptr()),
-                0,
+                None,
                 PCWSTR::null(),
                 REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
@@ -346,7 +346,7 @@ mod win_autostart {
             let set_status = RegSetValueExW(
                 hkey,
                 PCWSTR(value_w.as_ptr()),
-                0,
+                None,
                 REG_SZ,
                 Some(bytes),
             );
@@ -381,7 +381,7 @@ mod win_autostart {
             if RegOpenKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey_w.as_ptr()),
-                0,
+                None,
                 KEY_SET_VALUE,
                 &mut hkey,
             )

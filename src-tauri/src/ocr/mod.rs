@@ -255,7 +255,7 @@ pub fn recognize_windows_bgra8(bgra: &[u8], width: u32, height: u32) -> Result<S
     let result = engine
         .RecognizeAsync(&bitmap)
         .map_err(|e| format!("调用 RecognizeAsync 失败: {e}"))?
-        .get()
+        .join()
         .map_err(|e| format!("等待 OCR 结果失败: {e}"))?;
 
     if let Ok(lines) = result.Lines() {
