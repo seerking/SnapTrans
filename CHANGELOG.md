@@ -1,0 +1,26 @@
+# 更新日志
+
+## v0.8.0（2026-12-19）
+
+自 v0.7.11 以来的安全、质量与体验大版本。
+
+### 安全（P0）
+- 下载资产固定版本 + SHA-256 校验：llama.cpp b13144、RapidOCR v0.2.0、混元模型固定 HF revision，镜像字节哈希不对直接拒绝
+- 远程翻译/OCR 端点强制 https（本机/局域网 http 仍可用），远程 OCR 明示截图发往的域名
+- 提交 Cargo.lock，CI frozen install，workflow 最小权限
+
+### 质量（P1）
+- 单元测试 4 → 22，CI 拆快速门禁（版本一致性、前端构建、cargo test）
+- 版本一键同步脚本，Dependabot，MIT LICENSE，SECURITY.md
+
+### 结构（P2）
+- commands/providers 大文件拆分，删 trigger 死代码
+- 统一 download.rs（续传+哈希校验），结构化错误码，本地脱敏日志 + 诊断导出
+
+### 体验（P3 + UI）
+- 翻译缓存、首次启动引导、无障碍、性能打点
+- 迷你工具条划词模式（翻译+复制，新装默认），解释/润色/总结/朗读显隐开关，圆盘扇区动态
+- 结果卡片 Enter/Ctrl+C 复制译文
+
+### 依赖
+- zip 2.6→9.10（解压 CVE 修复）、TypeScript 7、windows 0.62、lucide-react 1.92、plugin-react 5、png/sha2、Actions 全升级
