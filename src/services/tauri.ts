@@ -10,6 +10,7 @@ import {
   type QuickAction,
   type RapidOcrProgressEvent,
   type RapidOcrStatus,
+  type SyncStatus,
   type TranslateChunkEvent,
   type UpdateInfo,
   type UpdateProgressEvent,
@@ -472,4 +473,37 @@ export async function exportDiagnostics(): Promise<string> {
     throw new Error("仅桌面端支持导出诊断报告");
   }
   return invoke<string>("export_diagnostics");
+}
+
+/**
+ * GitHub config sync. The password is passed to the backend for this
+ * one call only; it is never stored by the frontend. Both upload and
+ * download resolve to the sanitized config so the store can refresh.
+ */
+export async function syncUpload(password: string): Promise<AppConfig> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持配置同步");
+  }
+  return invoke<AppConfig>("sync_upload", { password });
+}
+
+export async function syncDownload(password: string): Promise<AppConfig> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持配置同步");
+  }
+  return invoke<AppConfig>("sync_download", { password });
+}
+
+export async function getSyncStatus(): Promise<SyncStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      repo: "",
+      hasToken: false,
+      autoPull: false,
+      rememberPassword: false,
+      hasSavedPassword: false,
+      lastAt: null,
+    };
+  }
+  return invoke<SyncStatus>("sync_status");
 }

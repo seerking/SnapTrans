@@ -375,6 +375,8 @@ fn is_sensitive_key(key: &str) -> bool {
     const ALLOWED: &[&str] = &[
         "has_api_key",
         "has_ocr_remote_key",
+        "has_sync_token",
+        "has_sync_password",
         "source_lang",
         "target_lang",
         "content_length",
@@ -438,12 +440,24 @@ pub fn scrub_text(text: &str) -> String {
 }
 
 /// Redacts credential-shaped substrings wherever they appear:
-/// `Bearer …`, `DeepL-Auth-Key …`, `sk-…`, `dpapi:…`, `key=value`
+/// `Bearer …`, `DeepL-Auth-Key …`, `sk-…`, `dpapi:…`, GitHub PATs
+/// (`github_pat_…`, `ghp_…`, …), `key=value`
 /// pairs, URL userinfo/query, and long base64/hex blobs (screenshot
 /// or key material). Ordinary words, model names and hosts survive.
 fn scrub_tokens(value: &str) -> String {
     let mut out = value.to_string();
-    for marker in ["bearer ", "deepl-auth-key ", "dpapi:", "sk-"] {
+    for marker in [
+        "bearer ",
+        "deepl-auth-key ",
+        "dpapi:",
+        "sk-",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+    ] {
         out = redact_after_marker(&out, marker);
     }
     for marker in [
@@ -657,12 +671,16 @@ mod tests {
                 ("translation", "this is the translation"),
                 ("screenshot_base64", "iVBORw0KGgo"),
                 ("has_api_key", "true"),
+                ("has_sync_token", "true"),
+                ("sync_token", "github_pat_should-not-appear"),
+                ("sync_password", "sync-password-should-not-appear"),
                 ("source_lang", "en"),
             ],
             UNIX_EPOCH,
         );
         assert!(line.contains("code=auth"), "{line}");
         assert!(line.contains("has_api_key=true"), "{line}");
+        assert!(line.contains("has_sync_token=true"), "{line}");
         assert!(line.contains("source_lang=en"), "{line}");
         for leaked in [
             "sk-live-secret-value",
@@ -670,10 +688,12 @@ mod tests {
             "这是原文内容",
             "this is the translation",
             "iVBORw0KGgo",
+            "github_pat_should-not-appear",
+            "sync-password-should-not-appear",
         ] {
             assert!(!line.contains(leaked), "leaked {leaked} in {line}");
         }
-        assert_eq!(line.matches(REDACTED).count(), 5, "{line}");
+        assert_eq!(line.matches(REDACTED).count(), 7, "{line}");
     }
 
     #[test]
@@ -688,6 +708,14 @@ mod tests {
             "key sk-[redacted] end"
         );
         assert_eq!(scrub_value("dpapi:AQAAANCMnd8BFdERjHo"), "dpapi:[redacted]");
+        assert_eq!(
+            scrub_value("pat github_pat_11ABCDEFG0aBcDeFg end"),
+            "pat github_pat_[redacted] end"
+        );
+        assert_eq!(
+            scrub_value("old ghp_abc123XYZ end"),
+            "old ghp_[redacted] end"
+        );
         assert_eq!(
             scrub_value("https://user:pass@api.example.com/v1?api_key=secret123"),
             "https://[redacted]@api.example.com/v1?[redacted]"

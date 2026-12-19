@@ -64,6 +64,28 @@ export interface AppConfig {
   launchAtStartup: boolean;
   shortcuts: ShortcutConfig;
   providers: ProviderConfig[];
+  /** GitHub config sync: private repo slug `owner/repo`. */
+  syncRepo?: string;
+  /** Fine-grained PAT; only ever sent to the backend, never received back. */
+  syncToken?: string;
+  hasSyncToken?: boolean;
+  syncAutoPull?: boolean;
+  /** Opt-in: remember the sync encryption password on this machine. */
+  syncRememberPassword?: boolean;
+  syncPassword?: string;
+  hasSyncPassword?: boolean;
+  /** Epoch milliseconds of the last successful upload/download. */
+  syncLastAt?: number | null;
+}
+
+/** Result of the `sync_status` command. */
+export interface SyncStatus {
+  repo: string;
+  hasToken: boolean;
+  autoPull: boolean;
+  rememberPassword: boolean;
+  hasSavedPassword: boolean;
+  lastAt?: number | null;
 }
 
 /** Structured IPC error from the Rust side (`crate::error::AppError`). */
@@ -185,6 +207,14 @@ export const DEFAULT_CONFIG: AppConfig = {
   clipboardWatch: false,
   autoHideOnBlur: true,
   launchAtStartup: false,
+  syncRepo: "",
+  syncToken: "",
+  hasSyncToken: false,
+  syncAutoPull: false,
+  syncRememberPassword: false,
+  syncPassword: "",
+  hasSyncPassword: false,
+  syncLastAt: null,
   shortcuts: {
     screenshot: "Alt+Q",
     selection: "Alt+D",

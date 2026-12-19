@@ -62,6 +62,28 @@
 - 支持自定义 Base URL、Model、System Prompt 与一键连通性测试。
 - 所有 API Key 均经 **Windows DPAPI** 加密后落盘，不以明文存储。
 
+### 6. 配置同步（GitHub 私有仓库，换电脑不丢 API Key）
+DPAPI 与本机绑定，配置文件拷到另一台电脑也解不开云端 API Key。为此可把配置
+**先用你自己的密码加密**（Argon2id 派生密钥 + AES-256-GCM），再存到你自己的
+GitHub **私有**仓库；另一台电脑填同样的 Token 和密码即可一键恢复全部配置。
+
+**首次设置（在已有配置的电脑上）：**
+
+1. 在 GitHub 新建一个**私有**仓库（Private），例如 `snaptrans-config`。
+2. 生成 fine-grained PAT：GitHub 头像 → Settings → Developer settings →
+   Personal access tokens → Fine-grained tokens → Generate new token；
+   Repository access 只选刚才那个仓库，Permissions 里只给
+   **Contents: Read and write**，其余不给。
+3. 打开 SnapTrans「设置 → 云端 API → 配置同步」，填仓库 `你的用户名/snaptrans-config`
+   和刚生成的 Token，点「保存设置」。
+4. 设置一个至少 8 位的**加密密码**（请牢记，忘记将无法恢复远端配置），
+   点「上传到 GitHub」。
+
+**在另一台电脑上恢复：** 安装 SnapTrans 后打开同一设置区，填同样的仓库、
+Token 和加密密码，点「下载到本机」，API Key 等配置即恢复可用。
+可选开启「记住加密密码 + 启动时自动下载」，之后每次启动自动拉取最新配置
+（密码经 DPAPI 存在本机，能登录你 Windows 账户的人即可解密，请自行权衡）。
+
 ---
 
 ## 默认快捷键

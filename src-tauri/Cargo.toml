@@ -28,6 +28,13 @@ sevenz-rust = "0.6"
 png = "0.18"
 sha2 = "0.11"
 thiserror = "2"
+# GitHub config sync: Argon2id KDF + AES-256-GCM envelope (sync_crypto.rs).
+# Slim feature sets: no PHC-string / RNG-generator APIs needed.
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+base64 = "0.22"
+getrandom = "0.4"
+zeroize = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
