@@ -1,6 +1,6 @@
 # 更新日志
 
-## 未发布
+## v0.9.0（2026-12-19）
 
 - **全面更名：SnapTrans · 秒译 → Yida · 译达**（仓库、软件名、安装包名、
   identifier `com.seerking.yida`）。旧版配置目录（含 DPAPI 加密的 API Key、

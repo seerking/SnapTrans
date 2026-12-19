@@ -115,8 +115,8 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
       hasUpdate: false,
-      currentVersion: "0.8.3",
-      latestVersion: "0.8.3",
+      currentVersion: "0.9.0",
+      latestVersion: "0.9.0",
       releaseNotes: "当前为浏览器预览模式",
       releaseUrl: "https://github.com/seerking/Yida/releases",
     };
