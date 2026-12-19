@@ -11,6 +11,7 @@ pub use types::TranslateChunkEvent;
 
 use crate::commands::AppState;
 use crate::config::{ProviderConfig, ProviderKind, QuickAction};
+use crate::error::{AppError, AppResult};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -131,7 +132,9 @@ pub async fn refine_stream(
             .await
         }
         ProviderKind::Deepl => {
-            Err("DeepL 仅支持直接翻译，请切换到大模型或本地混元引擎使用译后精调".into())
+            Err(AppError::engine(
+                "DeepL 仅支持直接翻译，请切换到大模型或本地混元引擎使用译后精调",
+            ))
         }
     };
 
@@ -176,7 +179,10 @@ pub async fn run_action_stream(
             );
             let api_key = provider.api_key.trim();
             if api_key.is_empty() && !is_local_url(&endpoint) {
-                Err(format!("请先在设置中填写「{}」的 API Key", provider.name))
+                Err(AppError::auth(format!(
+                    "请先在设置中填写「{}」的 API Key",
+                    provider.name
+                )))
             } else {
                 let (system_prompt, user_prompt) =
                     build_action_prompts(action, &text, &target_lang);
@@ -199,14 +205,17 @@ pub async fn run_action_stream(
                 )
                 .await
                 {
-                    Err(_) => Err("接口连接超时（30秒）".into()),
-                    Ok(Err(e)) => Err(format!("请求失败: {e}")),
+                    Err(_) => Err(AppError::network("接口连接超时（30秒）")),
+                    Ok(Err(e)) => Err(AppError::network(format!("请求失败: {e}"))),
                     Ok(Ok(resp)) if !resp.status().is_success() => {
                         let status = resp.status();
                         let body = resp.text().await.unwrap_or_default();
-                        Err(format!(
-                            "接口返回错误 ({status}): {}",
-                            truncate_snippet(&body, 512)
+                        Err(AppError::from_http_status(
+                            status.as_u16(),
+                            format!(
+                                "接口返回错误 ({status}): {}",
+                                truncate_snippet(&body, 512)
+                            ),
                         ))
                     }
                     Ok(Ok(resp)) => consume_openai_sse(&app, &request_id, resp).await,
@@ -238,15 +247,15 @@ pub async fn run_action_stream(
                     )
                     .await
                     {
-                        Err(_) => Err("本地混元服务响应超时（30秒）".into()),
-                        Ok(Err(e)) => Err(format!("本地混元服务请求失败: {e}")),
+                        Err(_) => Err(AppError::engine("本地混元服务响应超时（30秒）")),
+                        Ok(Err(e)) => Err(AppError::engine(format!("本地混元服务请求失败: {e}"))),
                         Ok(Ok(resp)) if !resp.status().is_success() => {
                             let status = resp.status();
                             let body = resp.text().await.unwrap_or_default();
-                            Err(format!(
+                            Err(AppError::engine(format!(
                                 "本地混元服务返回错误 ({status}): {}",
                                 truncate_snippet(&body, 512)
-                            ))
+                            )))
                         }
                         Ok(Ok(resp)) => consume_openai_sse(&app, &request_id, resp).await,
                     }
@@ -254,7 +263,9 @@ pub async fn run_action_stream(
             }
         }
         ProviderKind::Deepl => {
-            Err("DeepL 仅支持直接翻译，请切换到大模型或本地混元引擎使用该动作".into())
+            Err(AppError::engine(
+                "DeepL 仅支持直接翻译，请切换到大模型或本地混元引擎使用该动作",
+            ))
         }
     };
 
@@ -279,7 +290,7 @@ pub async fn translate_collect(
     text: &str,
     source_lang: &str,
     target_lang: &str,
-) -> Result<String, String> {
+) -> AppResult<String> {
     validate_provider_endpoint(provider)?;
     match provider.kind {
         ProviderKind::OpenaiCompatible => {
@@ -289,7 +300,10 @@ pub async fn translate_collect(
             );
             let api_key = provider.api_key.trim();
             if api_key.is_empty() && !is_local_url(&endpoint) {
-                return Err(format!("请先在设置中填写「{}」的 API Key", provider.name));
+                return Err(AppError::auth(format!(
+                    "请先在设置中填写「{}」的 API Key",
+                    provider.name
+                )));
             }
             let base_system_prompt = provider.system_prompt.clone().unwrap_or_else(|| {
                 "You are SnapTrans, a precise and natural translator. Output only the translated text."
@@ -323,28 +337,28 @@ pub async fn translate_collect(
                 .send(),
             )
             .await
-            .map_err(|_| "翻译接口连接超时（30秒）".to_string())?
-            .map_err(|e| format!("请求失败: {e}"))?;
+            .map_err(|_| AppError::network("翻译接口连接超时（30秒）"))?
+            .map_err(|e| AppError::network(format!("请求失败: {e}")))?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(format!(
-                    "接口返回错误 ({status}): {}",
-                    truncate_snippet(&body, 512)
+                return Err(AppError::from_http_status(
+                    status.as_u16(),
+                    format!("接口返回错误 ({status}): {}", truncate_snippet(&body, 512)),
                 ));
             }
             let val: Value = resp
                 .json()
                 .await
-                .map_err(|e| format!("解析翻译响应失败: {e}"))?;
+                .map_err(|e| AppError::engine(format!("解析翻译响应失败: {e}")))?;
             let content = val["choices"][0]["message"]["content"]
                 .as_str()
                 .unwrap_or("")
                 .trim()
                 .to_string();
             if content.is_empty() {
-                return Err("模型返回为空".into());
+                return Err(AppError::engine("模型返回为空"));
             }
             Ok(content)
         }
@@ -385,28 +399,28 @@ pub async fn translate_collect(
                     .send(),
             )
             .await
-            .map_err(|_| "本地混元服务响应超时（30秒）".to_string())?
-            .map_err(|e| format!("本地混元服务请求失败: {e}"))?;
+            .map_err(|_| AppError::engine("本地混元服务响应超时（30秒）"))?
+            .map_err(|e| AppError::engine(format!("本地混元服务请求失败: {e}")))?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(format!(
+                return Err(AppError::engine(format!(
                     "本地混元服务返回错误 ({status}): {}",
                     truncate_snippet(&body, 512)
-                ));
+                )));
             }
             let val: Value = resp
                 .json()
                 .await
-                .map_err(|e| format!("解析混元响应失败: {e}"))?;
+                .map_err(|e| AppError::engine(format!("解析混元响应失败: {e}")))?;
             let content = val["choices"][0]["message"]["content"]
                 .as_str()
                 .unwrap_or("")
                 .trim()
                 .to_string();
             if content.is_empty() {
-                return Err("本地混元返回为空".into());
+                return Err(AppError::engine("本地混元返回为空"));
             }
             Ok(content)
         }
@@ -414,7 +428,10 @@ pub async fn translate_collect(
             let endpoint = provider.base_url.trim();
             let api_key = provider.api_key.trim();
             if api_key.is_empty() && !is_local_url(endpoint) {
-                return Err(format!("请先在设置中填写「{}」的 API Key", provider.name));
+                return Err(AppError::auth(format!(
+                    "请先在设置中填写「{}」的 API Key",
+                    provider.name
+                )));
             }
             let mapped_target = match target_lang {
                 "zh-CN" => "ZH-HANS",
@@ -442,19 +459,19 @@ pub async fn translate_collect(
                 .json(&payload)
                 .send()
                 .await
-                .map_err(|e| format!("DeepL 请求失败: {e}"))?;
+                .map_err(|e| AppError::network(format!("DeepL 请求失败: {e}")))?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(format!(
-                    "DeepL 返回错误 ({status}): {}",
-                    truncate_snippet(&body, 512)
+                return Err(AppError::from_http_status(
+                    status.as_u16(),
+                    format!("DeepL 返回错误 ({status}): {}", truncate_snippet(&body, 512)),
                 ));
             }
             let parsed: DeepLResponse = resp
                 .json()
                 .await
-                .map_err(|e| format!("解析 DeepL 响应失败: {e}"))?;
+                .map_err(|e| AppError::engine(format!("解析 DeepL 响应失败: {e}")))?;
             let translated = parsed
                 .translations
                 .into_iter()
@@ -462,7 +479,7 @@ pub async fn translate_collect(
                 .collect::<Vec<_>>()
                 .join("\n");
             if translated.trim().is_empty() {
-                return Err("DeepL 返回为空".into());
+                return Err(AppError::engine("DeepL 返回为空"));
             }
             Ok(translated)
         }
@@ -470,7 +487,7 @@ pub async fn translate_collect(
 }
 
 /// Quick connectivity & credential check for OpenAI-compatible and DeepL providers.
-pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String> {
+pub async fn test_connection(provider: &ProviderConfig) -> AppResult<String> {
     validate_provider_endpoint(provider)?;
     let start = std::time::Instant::now();
 
@@ -483,7 +500,7 @@ pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String
             );
             let api_key = provider.api_key.trim();
             if api_key.is_empty() && !is_local_url(&endpoint) {
-                return Err("请先填写 API Key".into());
+                return Err(AppError::auth("请先填写 API Key"));
             }
             let mut req = client_for_url(&endpoint)
                 .post(&endpoint)
@@ -500,12 +517,15 @@ pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("连接失败: {e}"))?;
+                .map_err(|e| AppError::network(format!("连接失败: {e}")))?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(format!("HTTP {status}: {}", truncate_snippet(&body, 160)));
+                return Err(AppError::from_http_status(
+                    status.as_u16(),
+                    format!("HTTP {status}: {}", truncate_snippet(&body, 160)),
+                ));
             }
             let ms = start.elapsed().as_millis();
             Ok(format!("连接正常 ({ms} ms)"))
@@ -514,7 +534,7 @@ pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String
             let endpoint = provider.base_url.trim();
             let api_key = provider.api_key.trim();
             if api_key.is_empty() && !is_local_url(endpoint) {
-                return Err("请先填写 DeepL API Key".into());
+                return Err(AppError::auth("请先填写 DeepL API Key"));
             }
 
             // Probe `/v2/usage` first so connectivity tests don't consume translation quota
@@ -532,7 +552,7 @@ pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String
                         return Ok(format!("DeepL 连接正常 ({ms} ms)"));
                     }
                     if resp.status().as_u16() == 403 {
-                        return Err("HTTP 403: DeepL API Key 无效或无权限".into());
+                        return Err(AppError::auth("HTTP 403: DeepL API Key 无效或无权限"));
                     }
                 }
             }
@@ -550,12 +570,15 @@ pub async fn test_connection(provider: &ProviderConfig) -> Result<String, String
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("DeepL 连接失败: {e}"))?;
+                .map_err(|e| AppError::network(format!("DeepL 连接失败: {e}")))?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(format!("HTTP {status}: {}", truncate_snippet(&body, 160)));
+                return Err(AppError::from_http_status(
+                    status.as_u16(),
+                    format!("HTTP {status}: {}", truncate_snippet(&body, 160)),
+                ));
             }
             let ms = start.elapsed().as_millis();
             Ok(format!("DeepL 连接正常 ({ms} ms)"))

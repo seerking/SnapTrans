@@ -38,7 +38,7 @@ import {
   startScreenshotCapture,
   writeClipboardText,
 } from "../services/tauri";
-import { isLocalProviderUrl, unwrapOcrLines } from "../utils/format";
+import { isLocalProviderUrl, unwrapOcrLines, formatIpcError } from "../utils/format";
 import { REFINE_PRESETS, guessSpeechLang, imageBlobToPngBase64 } from "./translator/helpers";
 
 export function TranslatorCard() {
@@ -139,7 +139,7 @@ export function TranslatorCard() {
       setSourceText(trimmed);
       void translate(trimmed, true);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      setErrorMessage(formatIpcError(err));
     } finally {
       setIsExtractingImage(false);
     }
@@ -295,7 +295,7 @@ export function TranslatorCard() {
         1500
       );
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      setErrorMessage(formatIpcError(err));
     }
   };
 
@@ -304,7 +304,7 @@ export function TranslatorCard() {
     try {
       await pasteTextToActiveWindow(translatedText);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      setErrorMessage(formatIpcError(err));
     }
   };
 
@@ -321,7 +321,7 @@ export function TranslatorCard() {
         1500
       );
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      setErrorMessage(formatIpcError(err));
     }
   };
 
@@ -341,7 +341,7 @@ export function TranslatorCard() {
 
   const safeRun = (promise: Promise<unknown>) => {
     void promise.catch((err) => {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      setErrorMessage(formatIpcError(err));
     });
   };
 

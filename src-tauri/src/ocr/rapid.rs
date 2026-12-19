@@ -1,4 +1,3 @@
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, File};
@@ -9,9 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncWriteExt, BufWriter};
 
-use crate::assets::{verify_pinned_file, RAPID_OCR};
+use crate::assets::RAPID_OCR;
+use crate::download::{
+    download_with_resume, percent, DownloadGuard, DownloadMessages, DownloadSpec,
+};
+use crate::error::{AppError, AppResult};
 use crate::providers::shared_http_client;
 
 const RAPID_OCR_MIN_ARCHIVE_BYTES: u64 = 5_000_000;
@@ -130,14 +132,14 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn rapid_root_dir(app: &AppHandle) -> Result<PathBuf, String> {
+fn rapid_root_dir(app: &AppHandle) -> AppResult<PathBuf> {
     let dir = app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("无法获取应用数据目录: {e}"))?
+        .map_err(|e| AppError::io(format!("无法获取应用数据目录: {e}")))?
         .join("ocr")
         .join("rapid");
-    fs::create_dir_all(&dir).map_err(|e| format!("创建 rapid ocr 目录失败: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| AppError::io(format!("创建 rapid ocr 目录失败: {e}")))?;
     Ok(dir)
 }
 
@@ -182,11 +184,7 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, downloaded: u64, total: u64, message: &str) {
-    let percent = if total > 0 {
-        ((downloaded * 100) / total).min(100) as u8
-    } else {
-        0
-    };
+    let percent = percent(downloaded, total);
     let _ = app.emit(
         "rapid_ocr:progress",
         RapidOcrProgressEvent {
@@ -310,6 +308,18 @@ fn is_safe_archive_entry_path(entry_name: &str) -> bool {
     true
 }
 
+/// Pre-rename format check for the downloaded archive (see
+/// `DownloadSpec::validate_part`); runs before the pinned-digest check.
+fn validate_rapid_archive(part_path: &Path) -> AppResult<()> {
+    if is_valid_7z_archive(part_path) {
+        Ok(())
+    } else {
+        Err(AppError::download(
+            "下载的 RapidOCR 压缩包校验失败（文件损坏或非 7z 归档），请切换下载源重试",
+        ))
+    }
+}
+
 fn spawn_rapid_process(exe_path: &Path) -> Result<RapidOcrProcess, String> {
     let work_dir = exe_path
         .parent()
@@ -422,13 +432,6 @@ fn spawn_rapid_process(exe_path: &Path) -> Result<RapidOcrProcess, String> {
     })
 }
 
-struct DownloadFlagGuard<'a>(&'a AtomicBool);
-impl Drop for DownloadFlagGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
 impl RapidOcrManager {
     pub fn is_installed(&self, app: &AppHandle) -> bool {
         rapid_root_dir(app)
@@ -437,7 +440,7 @@ impl RapidOcrManager {
             .is_some()
     }
 
-    pub fn status(&self, app: &AppHandle) -> Result<RapidOcrStatus, String> {
+    pub fn status(&self, app: &AppHandle) -> AppResult<RapidOcrStatus> {
         let root = rapid_root_dir(app)?;
         let installed = find_rapid_exe(&root).is_some();
         let dir_size_bytes = if installed { dir_size(&root) } else { 0 };
@@ -490,152 +493,51 @@ impl RapidOcrManager {
         }
     }
 
-    pub async fn install(&self, app: &AppHandle, mirror: &str) -> Result<RapidOcrStatus, String> {
-        if self
-            .download_in_progress
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err("RapidOCR 正在下载中，请勿重复点击".into());
-        }
-        let _dl_guard = DownloadFlagGuard(&self.download_in_progress);
+    pub async fn install(&self, app: &AppHandle, mirror: &str) -> AppResult<RapidOcrStatus> {
+        let _dl_guard = DownloadGuard::try_acquire(
+            &self.download_in_progress,
+            "RapidOCR 正在下载中，请勿重复点击",
+        )?;
 
         let root = rapid_root_dir(app)?;
         let archive_path = root.join("RapidOCR-json_v0.2.0.7z");
-        let part_path = archive_path.with_extension("part");
-        let url_meta_path = archive_path.with_extension("part.url");
         let url = match mirror {
             "gh_proxy" => RAPID_OCR.mirror_url.unwrap_or(RAPID_OCR.url),
             _ => RAPID_OCR.url,
         };
 
-        // Reset partial file if mirror/URL changed to prevent concatenating mismatched bytes
-        let prev_url = fs::read_to_string(&url_meta_path).unwrap_or_default();
-        if prev_url.trim() != url {
-            let _ = fs::remove_file(&part_path);
-            let _ = fs::write(&url_meta_path, url);
-        }
-
-        let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        let mut req = shared_http_client().get(url);
-        if existing_len > 0 {
-            req = req.header("Range", format!("bytes={existing_len}-"));
-        }
-
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| format!("下载 RapidOCR 失败: {e}"))?;
-
-        if resp.status().as_u16() == 416 && existing_len > 0 {
-            let _ = fs::remove_file(&part_path);
-            existing_len = 0;
-            resp = shared_http_client()
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| format!("重下 RapidOCR 失败: {e}"))?;
-        }
-
-        let status = resp.status();
-        if !status.is_success() && status.as_u16() != 206 {
-            return Err(format!("下载 RapidOCR 返回错误状态码: {status}"));
-        }
-        if let Some(ct) = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-        {
-            if ct.to_ascii_lowercase().contains("text/html") {
-                let _ = fs::remove_file(&part_path);
-                return Err("下载源返回了 HTML 错误页面，请切换下载源重试".into());
-            }
-        }
-
-        let resuming = status.as_u16() == 206 && existing_len > 0;
-        let remaining = resp.content_length().unwrap_or(0);
-        let total = if remaining > 0 {
-            if resuming {
-                existing_len + remaining
-            } else {
-                remaining
-            }
-        } else {
-            0
-        };
-
-        let file = if resuming {
-            tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(&part_path)
-                .await
-                .map_err(|e| format!("打开续传文件失败: {e}"))?
-        } else {
-            tokio::fs::File::create(&part_path)
-                .await
-                .map_err(|e| format!("创建临时文件失败: {e}"))?
-        };
-
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        let mut stream = resp.bytes_stream();
-        let mut downloaded: u64 = if resuming { existing_len } else { 0 };
-        let mut last_percent: u8 = if total > 0 {
-            ((downloaded * 100) / total).min(100) as u8
-        } else {
-            0
-        };
-
-        emit_progress(app, "downloading", downloaded, total, "正在下载 RapidOCR (PP-OCR ONNX)...");
-
-        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
-            .await
-            .map_err(|_| "下载 RapidOCR 超时，重新点击可断点续传".to_string())?
-        {
-            let bytes = chunk.map_err(|e| format!("读取下载流失败: {e}"))?;
-            writer
-                .write_all(&bytes)
-                .await
-                .map_err(|e| format!("写入压缩包失败: {e}"))?;
-            downloaded += bytes.len() as u64;
-
-            let percent = if total > 0 {
-                ((downloaded * 100) / total).min(100) as u8
-            } else {
-                0
-            };
-
-            if percent != last_percent || (total > 0 && downloaded == total) {
-                last_percent = percent;
-                emit_progress(app, "downloading", downloaded, total, "正在下载 RapidOCR (PP-OCR ONNX)...");
-            }
-        }
-
-        writer.flush().await.map_err(|e| format!("刷新文件失败: {e}"))?;
-        drop(writer);
-
-        if total > 0 && downloaded < total {
-            return Err(format!(
-                "RapidOCR 下载中断（{downloaded}/{total} 字节），再次点击可断点续传"
-            ));
-        }
-        if !is_valid_7z_archive(&part_path) {
-            let _ = fs::remove_file(&part_path);
-            let _ = fs::remove_file(&url_meta_path);
-            return Err("下载的 RapidOCR 压缩包校验失败（文件损坏或非 7z 归档），请切换下载源重试".into());
-        }
-
-        // Mirror bytes are trusted only if they match the pinned digest.
-        if let Err(e) = verify_pinned_file(&part_path, &RAPID_OCR) {
-            let _ = fs::remove_file(&part_path);
-            let _ = fs::remove_file(&url_meta_path);
-            return Err(e);
-        }
-
-        if archive_path.exists() {
-            let _ = fs::remove_file(&archive_path);
-        }
-        fs::rename(&part_path, &archive_path).map_err(|e| format!("保存压缩包失败: {e}"))?;
-        let _ = fs::remove_file(&url_meta_path);
+        // Shared Range-resume downloader; the 7z format check and the pinned
+        // SHA-256 verification both run on the `.part` file before it is
+        // renamed to the archive path. Message overrides preserve this
+        // engine's established wording.
+        download_with_resume(
+            shared_http_client(),
+            DownloadSpec {
+                url,
+                dest_path: &archive_path,
+                messages: DownloadMessages {
+                    html_error: "下载源返回了 HTML 错误页面，请切换下载源重试".into(),
+                    open_resume_failed: "打开续传文件失败".into(),
+                    timeout: "下载 RapidOCR 超时，重新点击可断点续传".into(),
+                    stream_failed: "读取下载流失败".into(),
+                    write_failed: "写入压缩包失败".into(),
+                    save_failed: "保存压缩包失败".into(),
+                    ..DownloadMessages::for_label("RapidOCR")
+                },
+                pinned: Some(&RAPID_OCR),
+                validate_part: Some(validate_rapid_archive),
+            },
+            &mut |downloaded, total| {
+                emit_progress(
+                    app,
+                    "downloading",
+                    downloaded,
+                    total,
+                    "正在下载 RapidOCR (PP-OCR ONNX)...",
+                )
+            },
+        )
+        .await?;
 
         emit_progress(app, "extracting", 100, 100, "正在解压 RapidOCR 引擎与模型...");
         let src = archive_path.clone();
@@ -647,15 +549,15 @@ impl RapidOcrManager {
                 }
                 sevenz_rust::default_entry_extract_fn(entry, reader, dest)
             })
-            .map_err(|e| format!("解压 RapidOCR 7z 失败: {e}"))
+            .map_err(|e| AppError::engine(format!("解压 RapidOCR 7z 失败: {e}")))
         })
         .await
-        .map_err(|e| format!("解压线程异常: {e}"))??;
+        .map_err(|e| AppError::internal(format!("解压线程异常: {e}")))??;
 
         let _ = fs::remove_file(&archive_path);
 
         if find_rapid_exe(&root).is_none() {
-            return Err("解压完成但未找到 RapidOCR-json.exe".into());
+            return Err(AppError::engine("解压完成但未找到 RapidOCR-json.exe"));
         }
 
         emit_progress(app, "done", 100, 100, "RapidOCR 离线引擎已就绪");
@@ -664,15 +566,15 @@ impl RapidOcrManager {
         Ok(st)
     }
 
-    pub fn delete(&self, app: &AppHandle) -> Result<RapidOcrStatus, String> {
+    pub fn delete(&self, app: &AppHandle) -> AppResult<RapidOcrStatus> {
         if self.download_in_progress.load(Ordering::SeqCst) {
-            return Err("RapidOCR 正在下载安装中，请等待完成后再删除".into());
+            return Err(AppError::download("RapidOCR 正在下载安装中，请等待完成后再删除"));
         }
         self.stop();
         let root = rapid_root_dir(app)?;
         if root.exists() {
-            fs::remove_dir_all(&root).map_err(|e| format!("删除 RapidOCR 目录失败: {e}"))?;
-            fs::create_dir_all(&root).map_err(|e| format!("重建目录失败: {e}"))?;
+            fs::remove_dir_all(&root).map_err(|e| AppError::io(format!("删除 RapidOCR 目录失败: {e}")))?;
+            fs::create_dir_all(&root).map_err(|e| AppError::io(format!("重建目录失败: {e}")))?;
         }
         let st = self.status(app)?;
         let _ = app.emit("rapid_ocr:status", st.clone());
@@ -736,7 +638,7 @@ impl RapidOcrManager {
         app: &AppHandle,
         image_base64: &str,
     ) -> Result<String, String> {
-        let root = rapid_root_dir(app)?;
+        let root = rapid_root_dir(app).map_err(|e| e.to_string())?;
         let exe = find_rapid_exe(&root).ok_or_else(|| "RapidOCR 尚未安装".to_string())?;
 
         let clean_b64 = match image_base64.find(',') {

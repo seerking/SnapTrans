@@ -1,5 +1,3 @@
-use futures_util::StreamExt;
-use reqwest::Client;
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -10,9 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncWriteExt, BufWriter};
 
 use crate::assets::{verify_pinned_file, HUNYUAN_MODEL, LLAMA_CPP};
+use crate::download::{download_with_resume, percent, DownloadGuard, DownloadMessages, DownloadSpec};
+use crate::error::{AppError, AppResult};
 use crate::providers::{shared_http_client, shared_local_client};
 
 const MODEL_FILENAME: &str = "HY-MT1.5-1.8B-Q4_K_M.gguf";
@@ -139,27 +138,27 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
+fn runtime_dir(app: &AppHandle) -> AppResult<PathBuf> {
     let dir = app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("无法获取应用数据目录: {e}"))?
+        .map_err(|e| AppError::io(format!("无法获取应用数据目录: {e}")))?
         .join("runtime");
-    fs::create_dir_all(&dir).map_err(|e| format!("创建 runtime 目录失败: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| AppError::io(format!("创建 runtime 目录失败: {e}")))?;
     Ok(dir)
 }
 
-fn models_dir(app: &AppHandle) -> Result<PathBuf, String> {
+fn models_dir(app: &AppHandle) -> AppResult<PathBuf> {
     let dir = app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("无法获取应用数据目录: {e}"))?
+        .map_err(|e| AppError::io(format!("无法获取应用数据目录: {e}")))?
         .join("models");
-    fs::create_dir_all(&dir).map_err(|e| format!("创建 models 目录失败: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| AppError::io(format!("创建 models 目录失败: {e}")))?;
     Ok(dir)
 }
 
-fn server_exe_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn server_exe_path(app: &AppHandle) -> AppResult<PathBuf> {
     #[cfg(target_os = "windows")]
     let exe_name = "llama-server.exe";
     #[cfg(not(target_os = "windows"))]
@@ -168,7 +167,7 @@ fn server_exe_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(runtime_dir(app)?.join(exe_name))
 }
 
-fn model_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn model_file_path(app: &AppHandle) -> AppResult<PathBuf> {
     Ok(models_dir(app)?.join(MODEL_FILENAME))
 }
 
@@ -187,11 +186,7 @@ fn is_valid_gguf(path: &Path) -> bool {
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, downloaded: u64, total: u64, message: &str) {
-    let percent = if total > 0 {
-        ((downloaded * 100) / total).min(100) as u8
-    } else {
-        0
-    };
+    let percent = percent(downloaded, total);
     let _ = app.emit(
         "local_llm:progress",
         LocalLlmProgressEvent {
@@ -204,142 +199,6 @@ fn emit_progress(app: &AppHandle, stage: &str, downloaded: u64, total: u64, mess
     );
 }
 
-/// Async streaming downloader with HTTP Range resume support, URL-change reset,
-/// HTML error-page rejection, and strict byte-length verification.
-async fn download_file_with_resume(
-    app: &AppHandle,
-    client: &Client,
-    url: &str,
-    dest_path: &Path,
-    stage: &str,
-    label: &str,
-) -> Result<(), String> {
-    let part_path = dest_path.with_extension("part");
-    let url_meta_path = dest_path.with_extension("part.url");
-
-    // Reset partial file whenever URL/mirror changes to prevent concatenating mismatched bytes
-    let prev_url = fs::read_to_string(&url_meta_path).unwrap_or_default();
-    if prev_url.trim() != url {
-        let _ = fs::remove_file(&part_path);
-        let _ = fs::write(&url_meta_path, url);
-    }
-
-    let mut existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-
-    let mut req = client.get(url);
-    if existing_len > 0 {
-        req = req.header("Range", format!("bytes={existing_len}-"));
-    }
-
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("下载 {label} 失败: {e}"))?;
-
-    if resp.status().as_u16() == 416 && existing_len > 0 {
-        let _ = fs::remove_file(&part_path);
-        existing_len = 0;
-        resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("重下 {label} 失败: {e}"))?;
-    }
-
-    let status = resp.status();
-    if !status.is_success() && status.as_u16() != 206 {
-        return Err(format!("下载 {label} 返回错误状态码: {status}"));
-    }
-    if let Some(ct) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        if ct.to_ascii_lowercase().contains("text/html") {
-            let _ = fs::remove_file(&part_path);
-            let _ = fs::remove_file(&url_meta_path);
-            return Err(format!("下载 {label} 返回了 HTML 错误页面，请切换下载源重试"));
-        }
-    }
-
-    let resuming = status.as_u16() == 206 && existing_len > 0;
-    let remaining = resp.content_length().unwrap_or(0);
-    let total = if remaining > 0 {
-        if resuming {
-            existing_len + remaining
-        } else {
-            remaining
-        }
-    } else {
-        0
-    };
-
-    let file = if resuming {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&part_path)
-            .await
-            .map_err(|e| format!("打开断点续传文件失败: {e}"))?
-    } else {
-        tokio::fs::File::create(&part_path)
-            .await
-            .map_err(|e| format!("创建临时文件失败: {e}"))?
-    };
-
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = if resuming { existing_len } else { 0 };
-    let mut last_percent: u8 = if total > 0 {
-        ((downloaded * 100) / total).min(100) as u8
-    } else {
-        0
-    };
-
-    emit_progress(app, stage, downloaded, total, &format!("正在下载 {label}..."));
-
-    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
-        .await
-        .map_err(|_| format!("下载 {label} 超时（60秒无数据），重新点击可断点续传"))?
-    {
-        let bytes = chunk.map_err(|e| format!("读取 {label} 数据流失败: {e}"))?;
-        writer
-            .write_all(&bytes)
-            .await
-            .map_err(|e| format!("写入 {label} 失败: {e}"))?;
-        downloaded += bytes.len() as u64;
-
-        let percent = if total > 0 {
-            ((downloaded * 100) / total).min(100) as u8
-        } else {
-            0
-        };
-
-        if percent != last_percent || (total > 0 && downloaded == total) {
-            last_percent = percent;
-            emit_progress(app, stage, downloaded, total, &format!("正在下载 {label}..."));
-        }
-    }
-
-    writer
-        .flush()
-        .await
-        .map_err(|e| format!("刷新文件失败: {e}"))?;
-    drop(writer);
-
-    if total > 0 && downloaded < total {
-        return Err(format!(
-            "{label} 下载中断（{downloaded}/{total} 字节），再次点击可断点续传"
-        ));
-    }
-
-    if dest_path.exists() {
-        let _ = fs::remove_file(dest_path);
-    }
-    fs::rename(&part_path, dest_path).map_err(|e| format!("保存 {label} 失败: {e}"))?;
-    let _ = fs::remove_file(&url_meta_path);
-    Ok(())
-}
-
 fn is_valid_zip(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
@@ -348,19 +207,19 @@ fn is_valid_zip(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && magic == [0x50, 0x4B, 0x03, 0x04]
 }
 
-fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> AppResult<()> {
     if !is_valid_zip(zip_path) {
-        return Err("下载的 llama.cpp 压缩包损坏（非有效 ZIP 文件）".into());
+        return Err(AppError::download("下载的 llama.cpp 压缩包损坏（非有效 ZIP 文件）"));
     }
-    let file = File::open(zip_path).map_err(|e| format!("打开压缩包失败: {e}"))?;
+    let file = File::open(zip_path).map_err(|e| AppError::io(format!("打开压缩包失败: {e}")))?;
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("解析 llama.cpp 压缩包失败: {e}"))?;
+        zip::ZipArchive::new(file).map_err(|e| AppError::engine(format!("解析 llama.cpp 压缩包失败: {e}")))?;
 
     let mut found_server = false;
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
-            .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+            .map_err(|e| AppError::engine(format!("读取压缩包条目失败: {e}")))?;
         if entry.is_dir() {
             continue;
         }
@@ -379,9 +238,9 @@ fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> Result<(), String>
         if lower == "llama-server.exe" || lower == "llama-server" || lower.ends_with(".dll") {
             let out_path = dest_dir.join(&fname);
             let mut out_file =
-                File::create(&out_path).map_err(|e| format!("解压 {fname} 失败: {e}"))?;
+                File::create(&out_path).map_err(|e| AppError::io(format!("解压 {fname} 失败: {e}")))?;
             io::copy(&mut entry, &mut out_file)
-                .map_err(|e| format!("写入 {fname} 失败: {e}"))?;
+                .map_err(|e| AppError::io(format!("写入 {fname} 失败: {e}")))?;
             if lower.starts_with("llama-server") {
                 found_server = true;
             }
@@ -389,16 +248,9 @@ fn extract_llama_runtime(zip_path: &Path, dest_dir: &Path) -> Result<(), String>
     }
 
     if !found_server {
-        return Err("压缩包中未找到 llama-server 可执行文件".into());
+        return Err(AppError::engine("压缩包中未找到 llama-server 可执行文件"));
     }
     Ok(())
-}
-
-struct DownloadFlagGuard<'a>(&'a AtomicBool);
-impl Drop for DownloadFlagGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
 }
 
 /// Ensures an aborted cold-start future never leaves an unready `llama-server` running.
@@ -435,7 +287,7 @@ impl LocalLlmManager {
         InFlightGuard(self)
     }
 
-    pub fn status(&self, app: &AppHandle) -> Result<LocalLlmStatus, String> {
+    pub fn status(&self, app: &AppHandle) -> AppResult<LocalLlmStatus> {
         let exe_ok = server_exe_path(app)?.exists();
         let model_path = model_file_path(app)?;
         let model_ok = is_valid_gguf(&model_path);
@@ -444,7 +296,7 @@ impl LocalLlmManager {
         let mut guard = self
             .process
             .lock()
-            .map_err(|e| format!("读取本地推理进程锁失败: {e}"))?;
+            .map_err(|e| AppError::engine(format!("读取本地推理进程锁失败: {e}")))?;
 
         let mut server_running = false;
         let mut server_port = None;
@@ -516,15 +368,11 @@ impl LocalLlmManager {
         &self,
         app: &AppHandle,
         mirror: &str,
-    ) -> Result<LocalLlmStatus, String> {
-        if self
-            .download_in_progress
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err("离线模型正在下载中，请勿重复点击".into());
-        }
-        let _dl_guard = DownloadFlagGuard(&self.download_in_progress);
+    ) -> AppResult<LocalLlmStatus> {
+        let _dl_guard = DownloadGuard::try_acquire(
+            &self.download_in_progress,
+            "离线模型正在下载中，请勿重复点击",
+        )?;
         let client = shared_http_client();
 
         let exe_path = server_exe_path(app)?;
@@ -533,41 +381,59 @@ impl LocalLlmManager {
             // match the SHA-256 compiled into the app (see crate::assets).
             let zip_path = runtime_dir(app)?.join("llama-win-cpu-x64.zip");
 
+            // Mirror first (unless the official source was chosen); the
+            // shared downloader verifies the pinned digest before the zip
+            // reaches its final path, so a bad mirror simply falls through
+            // to the official URL.
             let mut downloaded_ok = false;
             if mirror != "huggingface" {
                 if let Some(mirror_url) = LLAMA_CPP.mirror_url {
-                    if download_file_with_resume(
-                        app,
+                    let label = "llama.cpp 推理引擎 (国内加速)";
+                    downloaded_ok = download_with_resume(
                         client,
-                        mirror_url,
-                        &zip_path,
-                        "runtime",
-                        "llama.cpp 推理引擎 (国内加速)",
+                        DownloadSpec {
+                            url: mirror_url,
+                            dest_path: &zip_path,
+                            messages: DownloadMessages::for_label(label),
+                            pinned: Some(&LLAMA_CPP),
+                            validate_part: None,
+                        },
+                        &mut |downloaded, total| {
+                            emit_progress(
+                                app,
+                                "runtime",
+                                downloaded,
+                                total,
+                                &format!("正在下载 {label}..."),
+                            )
+                        },
                     )
                     .await
-                    .is_ok()
-                        && verify_pinned_file(&zip_path, &LLAMA_CPP).is_ok()
-                    {
-                        downloaded_ok = true;
-                    } else {
-                        let _ = fs::remove_file(&zip_path);
-                    }
+                    .is_ok();
                 }
             }
             if !downloaded_ok {
-                download_file_with_resume(
-                    app,
+                let label = "llama.cpp 推理引擎";
+                download_with_resume(
                     client,
-                    LLAMA_CPP.url,
-                    &zip_path,
-                    "runtime",
-                    "llama.cpp 推理引擎",
+                    DownloadSpec {
+                        url: LLAMA_CPP.url,
+                        dest_path: &zip_path,
+                        messages: DownloadMessages::for_label(label),
+                        pinned: Some(&LLAMA_CPP),
+                        validate_part: None,
+                    },
+                    &mut |downloaded, total| {
+                        emit_progress(
+                            app,
+                            "runtime",
+                            downloaded,
+                            total,
+                            &format!("正在下载 {label}..."),
+                        )
+                    },
                 )
                 .await?;
-                if let Err(e) = verify_pinned_file(&zip_path, &LLAMA_CPP) {
-                    let _ = fs::remove_file(&zip_path);
-                    return Err(e);
-                }
             }
 
             emit_progress(app, "extracting", 100, 100, "正在解压推理引擎...");
@@ -575,7 +441,7 @@ impl LocalLlmManager {
             let zpath = zip_path.clone();
             tokio::task::spawn_blocking(move || extract_llama_runtime(&zpath, &rdir))
                 .await
-                .map_err(|e| format!("解压线程异常: {e}"))??;
+                .map_err(|e| AppError::internal(format!("解压线程异常: {e}")))??;
             let _ = fs::remove_file(&zip_path);
         }
 
@@ -592,23 +458,33 @@ impl LocalLlmManager {
                 "huggingface" => HUNYUAN_MODEL.url,
                 _ => HUNYUAN_MODEL.mirror_url.unwrap_or(HUNYUAN_MODEL.url),
             };
-            download_file_with_resume(
-                app,
+            let label = "混元 HY-MT1.5-1.8B (Q4_K_M)";
+            download_with_resume(
                 client,
-                model_url,
-                &model_path,
-                "model",
-                "混元 HY-MT1.5-1.8B (Q4_K_M)",
+                DownloadSpec {
+                    url: model_url,
+                    dest_path: &model_path,
+                    messages: DownloadMessages::for_label(label),
+                    pinned: Some(&HUNYUAN_MODEL),
+                    validate_part: None,
+                },
+                &mut |downloaded, total| {
+                    emit_progress(
+                        app,
+                        "model",
+                        downloaded,
+                        total,
+                        &format!("正在下载 {label}..."),
+                    )
+                },
             )
             .await?;
 
-            if let Err(e) = verify_pinned_file(&model_path, &HUNYUAN_MODEL) {
-                let _ = fs::remove_file(&model_path);
-                return Err(e);
-            }
             if !is_valid_gguf(&model_path) {
                 let _ = fs::remove_file(&model_path);
-                return Err("下载的模型文件校验失败（非有效 GGUF），请重试".into());
+                return Err(AppError::download(
+                    "下载的模型文件校验失败（非有效 GGUF），请重试",
+                ));
             }
         }
 
@@ -618,14 +494,14 @@ impl LocalLlmManager {
         Ok(st)
     }
 
-    pub fn delete_model(&self, app: &AppHandle) -> Result<LocalLlmStatus, String> {
+    pub fn delete_model(&self, app: &AppHandle) -> AppResult<LocalLlmStatus> {
         if self.download_in_progress.load(Ordering::SeqCst) {
-            return Err("离线模型正在下载中，请等待完成后再删除".into());
+            return Err(AppError::download("离线模型正在下载中，请等待完成后再删除"));
         }
         self.stop();
         let model_path = model_file_path(app)?;
         if model_path.exists() {
-            fs::remove_file(&model_path).map_err(|e| format!("删除模型文件失败: {e}"))?;
+            fs::remove_file(&model_path).map_err(|e| AppError::io(format!("删除模型文件失败: {e}")))?;
         }
         for ext in ["part", "part.url"] {
             let p = model_path.with_extension(ext);
@@ -640,10 +516,10 @@ impl LocalLlmManager {
 
     /// Single-flight startup: serializes cold starts, caps CPU threads + BELOW_NORMAL priority,
     /// attaches Windows Job Object, and cleans up automatically if aborted mid-startup.
-    pub async fn ensure_running(&self, app: &AppHandle) -> Result<u16, String> {
+    pub async fn ensure_running(&self, app: &AppHandle) -> AppResult<u16> {
         if let Some(st) = app.try_state::<crate::commands::AppState>() {
             if st.updating.load(Ordering::SeqCst) {
-                return Err("应用正在安装更新，暂不启动本地模型".into());
+                return Err(AppError::engine("应用正在安装更新，暂不启动本地模型"));
             }
         }
 
@@ -652,7 +528,7 @@ impl LocalLlmManager {
             let mut guard = self
                 .process
                 .lock()
-                .map_err(|e| format!("读取本地推理进程锁失败: {e}"))?;
+                .map_err(|e| AppError::engine(format!("读取本地推理进程锁失败: {e}")))?;
             if let Some(srv) = guard.as_mut() {
                 if srv.ready && matches!(srv.child.try_wait(), Ok(None)) {
                     self.touch_used();
@@ -672,7 +548,7 @@ impl LocalLlmManager {
             let mut guard = self
                 .process
                 .lock()
-                .map_err(|e| format!("读取本地推理进程锁失败: {e}"))?;
+                .map_err(|e| AppError::engine(format!("读取本地推理进程锁失败: {e}")))?;
             if let Some(srv) = guard.as_mut() {
                 if srv.ready && matches!(srv.child.try_wait(), Ok(None)) {
                     self.touch_used();
@@ -691,13 +567,15 @@ impl LocalLlmManager {
         let exe = server_exe_path(app)?;
         let model = model_file_path(app)?;
         if !exe.exists() || !is_valid_gguf(&model) {
-            return Err("尚未安装混元离线模型，请先在「设置 → 离线与更新」一键下载".into());
+            return Err(AppError::engine(
+                "尚未安装混元离线模型，请先在「设置 → 离线与更新」一键下载",
+            ));
         }
 
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .map(|a| a.port())
-            .map_err(|e| format!("分配本地空闲端口失败: {e}"))?;
+            .map_err(|e| AppError::engine(format!("分配本地空闲端口失败: {e}")))?;
 
         // Reserve half of logical cores for OS/DWM/WebView2 so desktop stays responsive
         let cores = std::thread::available_parallelism()
@@ -737,7 +615,7 @@ impl LocalLlmManager {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("启动本地 llama-server 失败: {e}"))?;
+            .map_err(|e| AppError::engine(format!("启动本地 llama-server 失败: {e}")))?;
 
         // Drain stderr in a bounded 4 KiB buffer so pipe never blocks and crashes produce diagnostics
         let stderr_tail = std::sync::Arc::new(Mutex::new(String::new()));
@@ -776,7 +654,7 @@ impl LocalLlmManager {
             let mut guard = self
                 .process
                 .lock()
-                .map_err(|e| format!("写入本地推理进程锁失败: {e}"))?;
+                .map_err(|e| AppError::engine(format!("写入本地推理进程锁失败: {e}")))?;
             *guard = Some(RunningServer {
                 child,
                 port,
@@ -798,9 +676,9 @@ impl LocalLlmManager {
                 let mut guard = self
                     .process
                     .lock()
-                    .map_err(|e| format!("读取本地推理进程锁失败: {e}"))?;
+                    .map_err(|e| AppError::engine(format!("读取本地推理进程锁失败: {e}")))?;
                 let Some(srv) = guard.as_mut() else {
-                    return Err("本地混元推理服务已取消启动".into());
+                    return Err(AppError::engine("本地混元推理服务已取消启动"));
                 };
                 if let Ok(Some(exit_status)) = srv.child.try_wait() {
                     *guard = None;
@@ -814,9 +692,9 @@ impl LocalLlmManager {
                     } else {
                         format!("；日志: {diag}")
                     };
-                    return Err(format!(
+                    return Err(AppError::engine(format!(
                         "本地混元推理进程异常退出 ({exit_status})，请检查内存是否充足或模型是否完整{extra}"
-                    ));
+                    )));
                 }
             }
 
@@ -836,19 +714,19 @@ impl LocalLlmManager {
 
         if !ready {
             self.stop();
-            return Err("本地混元推理服务启动超时，请检查内存是否充足".into());
+            return Err(AppError::engine("本地混元推理服务启动超时，请检查内存是否充足"));
         }
 
         {
             let mut guard = self
                 .process
                 .lock()
-                .map_err(|e| format!("更新本地推理进程状态失败: {e}"))?;
+                .map_err(|e| AppError::engine(format!("更新本地推理进程状态失败: {e}")))?;
             if let Some(srv) = guard.as_mut() {
                 srv.ready = true;
                 cold_guard.committed = true;
             } else {
-                return Err("本地混元推理服务已停止".into());
+                return Err(AppError::engine("本地混元推理服务已停止"));
             }
         }
 

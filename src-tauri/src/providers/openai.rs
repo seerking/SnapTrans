@@ -1,4 +1,5 @@
 use crate::config::ProviderConfig;
+use crate::error::{AppError, AppResult};
 use serde_json::json;
 use std::time::Duration;
 use tauri::AppHandle;
@@ -14,14 +15,17 @@ pub(super) async fn translate_openai_stream(
     text: &str,
     source_lang: &str,
     target_lang: &str,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let endpoint = format!(
         "{}/chat/completions",
         provider.base_url.trim_end_matches('/')
     );
     let api_key = provider.api_key.trim();
     if api_key.is_empty() && !is_local_url(&endpoint) {
-        return Err(format!("请先在设置中填写「{}」的 API Key", provider.name));
+        return Err(AppError::auth(format!(
+            "请先在设置中填写「{}」的 API Key",
+            provider.name
+        )));
     }
 
     let base_system_prompt = provider.system_prompt.clone().unwrap_or_else(|| {
@@ -58,15 +62,15 @@ pub(super) async fn translate_openai_stream(
         .send(),
     )
     .await
-    .map_err(|_| "翻译接口连接超时（30秒）".to_string())?
-    .map_err(|e| format!("请求失败: {e}"))?;
+    .map_err(|_| AppError::network("翻译接口连接超时（30秒）"))?
+    .map_err(|e| AppError::network(format!("请求失败: {e}")))?;
 
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "接口返回错误 ({status}): {}",
-            truncate_snippet(&body, 512)
+        return Err(AppError::from_http_status(
+            status.as_u16(),
+            format!("接口返回错误 ({status}): {}", truncate_snippet(&body, 512)),
         ));
     }
 
@@ -81,14 +85,17 @@ pub(super) async fn refine_openai_stream(
     previous_result: &str,
     instruction: &str,
     target_lang: &str,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let endpoint = format!(
         "{}/chat/completions",
         provider.base_url.trim_end_matches('/')
     );
     let api_key = provider.api_key.trim();
     if api_key.is_empty() && !is_local_url(&endpoint) {
-        return Err(format!("请先在设置中填写「{}」的 API Key", provider.name));
+        return Err(AppError::auth(format!(
+            "请先在设置中填写「{}」的 API Key",
+            provider.name
+        )));
     }
 
     let (system_prompt, user_prompt) =
@@ -113,15 +120,15 @@ pub(super) async fn refine_openai_stream(
         .send(),
     )
     .await
-    .map_err(|_| "精调接口连接超时（30秒）".to_string())?
-    .map_err(|e| format!("请求失败: {e}"))?;
+    .map_err(|_| AppError::network("精调接口连接超时（30秒）"))?
+    .map_err(|e| AppError::network(format!("请求失败: {e}")))?;
 
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "接口返回错误 ({status}): {}",
-            truncate_snippet(&body, 512)
+        return Err(AppError::from_http_status(
+            status.as_u16(),
+            format!("接口返回错误 ({status}): {}", truncate_snippet(&body, 512)),
         ));
     }
 

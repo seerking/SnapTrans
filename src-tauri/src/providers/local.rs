@@ -1,4 +1,5 @@
 use crate::commands::AppState;
+use crate::error::{AppError, AppResult};
 use serde_json::json;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -14,7 +15,7 @@ pub(super) async fn translate_local_hunyuan(
     text: &str,
     source_lang: &str,
     target_lang: &str,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let state = app.state::<AppState>();
     let _flight_guard = state.local_llm.begin_request();
     let port = state.local_llm.ensure_running(app).await?;
@@ -55,16 +56,16 @@ pub(super) async fn translate_local_hunyuan(
             .send(),
     )
     .await
-    .map_err(|_| "本地混元服务响应超时（30秒）".to_string())?
-    .map_err(|e| format!("本地混元服务请求失败: {e}"))?;
+    .map_err(|_| AppError::engine("本地混元服务响应超时（30秒）"))?
+    .map_err(|e| AppError::engine(format!("本地混元服务请求失败: {e}")))?;
 
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!(
+        return Err(AppError::engine(format!(
             "本地混元服务返回错误 ({status}): {}",
             truncate_snippet(&body, 512)
-        ));
+        )));
     }
 
     consume_openai_sse(app, request_id, response).await
@@ -77,7 +78,7 @@ pub(super) async fn refine_local_hunyuan(
     previous_result: &str,
     instruction: &str,
     target_lang: &str,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let state = app.state::<AppState>();
     let _flight_guard = state.local_llm.begin_request();
     let port = state.local_llm.ensure_running(app).await?;
@@ -109,16 +110,16 @@ pub(super) async fn refine_local_hunyuan(
             .send(),
     )
     .await
-    .map_err(|_| "本地混元服务响应超时（30秒）".to_string())?
-    .map_err(|e| format!("本地混元服务请求失败: {e}"))?;
+    .map_err(|_| AppError::engine("本地混元服务响应超时（30秒）"))?
+    .map_err(|e| AppError::engine(format!("本地混元服务请求失败: {e}")))?;
 
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!(
+        return Err(AppError::engine(format!(
             "本地混元服务返回错误 ({status}): {}",
             truncate_snippet(&body, 512)
-        ));
+        )));
     }
 
     consume_openai_sse(app, request_id, response).await

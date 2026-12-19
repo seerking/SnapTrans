@@ -34,7 +34,7 @@ import {
   stopLocalHunyuan,
   stopRapidOcr,
 } from "../services/tauri";
-import { unwrapOcrLines } from "../utils/format";
+import { unwrapOcrLines, formatIpcError } from "../utils/format";
 import {
   isPredominantlyChinese,
   loadPersistedHistory,
@@ -406,7 +406,7 @@ export const useAppStore = create<AppState>((set, get) => {
           isTranslating: false,
           activeRequestId: null,
           activeRequestSourceText: null,
-          errorMessage: err instanceof Error ? err.message : String(err),
+          errorMessage: formatIpcError(err),
         });
       }
     },
@@ -459,7 +459,7 @@ export const useAppStore = create<AppState>((set, get) => {
           isTranslating: false,
           activeRequestId: null,
           activeRequestSourceText: null,
-          errorMessage: err instanceof Error ? err.message : String(err),
+          errorMessage: formatIpcError(err),
         });
       }
     },
@@ -501,7 +501,7 @@ export const useAppStore = create<AppState>((set, get) => {
           isTranslating: false,
           activeRequestId: null,
           activeRequestSourceText: null,
-          errorMessage: err instanceof Error ? err.message : String(err),
+          errorMessage: formatIpcError(err),
         });
       }
     },
@@ -526,7 +526,7 @@ export const useAppStore = create<AppState>((set, get) => {
           isTranslating: false,
           activeRequestId: null,
           activeRequestSourceText: null,
-          errorMessage: event.error,
+          errorMessage: formatIpcError(event.error),
         });
         return;
       }
@@ -713,9 +713,7 @@ export const useAppStore = create<AppState>((set, get) => {
           checkingUpdate: false,
           updateError: silent
             ? null
-            : err instanceof Error
-              ? err.message
-              : String(err),
+            : formatIpcError(err),
         });
       }
     },
@@ -738,7 +736,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         set({
           updateProgress: null,
-          updateError: err instanceof Error ? err.message : String(err),
+          updateError: formatIpcError(err),
         });
       } finally {
         syncAutoHideSuspended();
@@ -785,7 +783,7 @@ export const useAppStore = create<AppState>((set, get) => {
         set({
           localLlmBusy: false,
           localLlmProgress: null,
-          localLlmError: err instanceof Error ? err.message : String(err),
+          localLlmError: formatIpcError(err),
         });
       } finally {
         syncAutoHideSuspended();
@@ -802,7 +800,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         set({
           localLlmBusy: false,
-          localLlmError: err instanceof Error ? err.message : String(err),
+          localLlmError: formatIpcError(err),
         });
       } finally {
         syncAutoHideSuspended();
@@ -819,7 +817,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         set({
           localLlmBusy: false,
-          localLlmError: err instanceof Error ? err.message : String(err),
+          localLlmError: formatIpcError(err),
         });
       } finally {
         syncAutoHideSuspended();
@@ -836,7 +834,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         set({
           localLlmBusy: false,
-          localLlmError: err instanceof Error ? err.message : String(err),
+          localLlmError: formatIpcError(err),
         });
       } finally {
         syncAutoHideSuspended();
@@ -883,7 +881,7 @@ export const useAppStore = create<AppState>((set, get) => {
         set({
           rapidOcrBusy: false,
           rapidOcrProgress: null,
-          rapidOcrError: err instanceof Error ? err.message : String(err),
+          rapidOcrError: formatIpcError(err),
         });
       } finally {
         syncAutoHideSuspended();
@@ -900,7 +898,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         set({
           rapidOcrBusy: false,
-          rapidOcrError: err instanceof Error ? err.message : String(err),
+          rapidOcrError: formatIpcError(err),
         });
       } finally {
         syncAutoHideSuspended();
@@ -917,7 +915,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         set({
           rapidOcrBusy: false,
-          rapidOcrError: err instanceof Error ? err.message : String(err),
+          rapidOcrError: formatIpcError(err),
         });
       } finally {
         syncAutoHideSuspended();

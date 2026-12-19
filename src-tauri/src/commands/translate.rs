@@ -2,6 +2,7 @@ use tauri::{AppHandle, State};
 
 use super::AppState;
 use crate::config::{ProviderConfig, QuickAction};
+use crate::error::{AppError, AppResult};
 use crate::providers;
 
 #[tauri::command]
@@ -29,12 +30,12 @@ pub async fn translate_text_stream(
     source_lang: String,
     target_lang: String,
     provider_id: String,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let provider = {
         let guard = state
             .config
             .lock()
-            .map_err(|e| format!("读取配置锁失败: {e}"))?;
+            .map_err(|e| AppError::internal(format!("读取配置锁失败: {e}")))?;
         guard
             .providers
             .iter()
@@ -47,7 +48,7 @@ pub async fn translate_text_stream(
     let mut guard = state
         .active_translation
         .lock()
-        .map_err(|e| format!("翻译任务锁异常: {e}"))?;
+        .map_err(|e| AppError::internal(format!("翻译任务锁异常: {e}")))?;
     if let Some((_, old_handle)) = guard.take() {
         old_handle.abort();
     }
@@ -72,15 +73,15 @@ pub async fn refine_translation_stream(
     instruction: String,
     target_lang: String,
     provider_id: String,
-) -> Result<(), String> {
+) -> AppResult<()> {
     if instruction.trim().is_empty() {
-        return Err("请输入精调或追问指令".into());
+        return Err(AppError::config("请输入精调或追问指令"));
     }
     let provider = {
         let guard = state
             .config
             .lock()
-            .map_err(|e| format!("读取配置锁失败: {e}"))?;
+            .map_err(|e| AppError::internal(format!("读取配置锁失败: {e}")))?;
         guard
             .providers
             .iter()
@@ -92,7 +93,7 @@ pub async fn refine_translation_stream(
     let mut guard = state
         .active_translation
         .lock()
-        .map_err(|e| format!("翻译任务锁异常: {e}"))?;
+        .map_err(|e| AppError::internal(format!("翻译任务锁异常: {e}")))?;
     if let Some((_, old_handle)) = guard.take() {
         old_handle.abort();
     }
@@ -124,12 +125,12 @@ pub async fn run_action_stream(
     action: QuickAction,
     target_lang: String,
     provider_id: String,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let provider = {
         let guard = state
             .config
             .lock()
-            .map_err(|e| format!("读取配置锁失败: {e}"))?;
+            .map_err(|e| AppError::internal(format!("读取配置锁失败: {e}")))?;
         guard
             .providers
             .iter()
@@ -141,7 +142,7 @@ pub async fn run_action_stream(
     let mut guard = state
         .active_translation
         .lock()
-        .map_err(|e| format!("翻译任务锁异常: {e}"))?;
+        .map_err(|e| AppError::internal(format!("翻译任务锁异常: {e}")))?;
     if let Some((_, old_handle)) = guard.take() {
         old_handle.abort();
     }
@@ -159,7 +160,7 @@ pub async fn run_action_stream(
 pub async fn test_provider_connection(
     state: State<'_, AppState>,
     mut provider: ProviderConfig,
-) -> Result<String, String> {
+) -> AppResult<String> {
     if provider.api_key.trim().is_empty() && provider.has_api_key {
         if let Ok(guard) = state.config.lock() {
             if let Some(stored) = guard.providers.iter().find(|p| p.id == provider.id) {

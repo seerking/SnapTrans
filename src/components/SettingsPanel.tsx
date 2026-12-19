@@ -20,7 +20,7 @@ import type {
   SelectionMode,
 } from "../types/translator";
 import { testProviderConnection } from "../services/tauri";
-import { formatMb } from "../utils/format";
+import { formatMb, formatIpcError } from "../utils/format";
 import { ShortcutRecorder } from "./ShortcutRecorder";
 import { LocalHunyuanCard } from "./LocalHunyuanCard";
 import { RapidOcrCard } from "./RapidOcrCard";
@@ -156,7 +156,7 @@ export function SettingsPanel() {
     try {
       await updateConfig(partial);
     } catch (err) {
-      setSettingsError(err instanceof Error ? err.message : String(err));
+      setSettingsError(formatIpcError(err));
     }
   };
 
@@ -186,7 +186,7 @@ export function SettingsPanel() {
     } catch (err) {
       setTestResult({
         ok: false,
-        message: err instanceof Error ? err.message : String(err),
+        message: formatIpcError(err),
       });
     }
   };
@@ -203,7 +203,7 @@ export function SettingsPanel() {
     } catch (err) {
       setTestResult({
         ok: false,
-        message: err instanceof Error ? err.message : String(err),
+        message: formatIpcError(err),
       });
     }
   };
@@ -220,7 +220,7 @@ export function SettingsPanel() {
     } catch (err) {
       setTestResult({
         ok: false,
-        message: err instanceof Error ? err.message : String(err),
+        message: formatIpcError(err),
       });
     }
   };
@@ -235,7 +235,7 @@ export function SettingsPanel() {
     } catch (err) {
       setTestResult({
         ok: false,
-        message: err instanceof Error ? err.message : String(err),
+        message: formatIpcError(err),
       });
     } finally {
       setTesting(false);

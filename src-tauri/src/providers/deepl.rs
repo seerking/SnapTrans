@@ -1,4 +1,5 @@
 use crate::config::ProviderConfig;
+use crate::error::{AppError, AppResult};
 use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
@@ -24,11 +25,14 @@ pub(super) async fn translate_deepl(
     text: &str,
     source_lang: &str,
     target_lang: &str,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let endpoint = provider.base_url.trim();
     let api_key = provider.api_key.trim();
     if api_key.is_empty() && !is_local_url(endpoint) {
-        return Err(format!("请先在设置中填写「{}」的 API Key", provider.name));
+        return Err(AppError::auth(format!(
+            "请先在设置中填写「{}」的 API Key",
+            provider.name
+        )));
     }
 
     let mapped_target = match target_lang {
@@ -60,21 +64,21 @@ pub(super) async fn translate_deepl(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("DeepL 请求失败: {e}"))?;
+        .map_err(|e| AppError::network(format!("DeepL 请求失败: {e}")))?;
 
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "DeepL 返回错误 ({status}): {}",
-            truncate_snippet(&body, 512)
+        return Err(AppError::from_http_status(
+            status.as_u16(),
+            format!("DeepL 返回错误 ({status}): {}", truncate_snippet(&body, 512)),
         ));
     }
 
     let parsed: DeepLResponse = response
         .json()
         .await
-        .map_err(|e| format!("解析 DeepL 响应失败: {e}"))?;
+        .map_err(|e| AppError::engine(format!("解析 DeepL 响应失败: {e}")))?;
 
     let translated = parsed
         .translations

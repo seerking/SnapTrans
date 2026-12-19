@@ -1,4 +1,5 @@
 use crate::assets::validate_remote_endpoint;
+use crate::error::AppResult;
 use crate::config::{ProviderConfig, ProviderKind};
 use reqwest::Client;
 use std::sync::OnceLock;
@@ -70,7 +71,7 @@ pub(super) fn emit_chunk(app: &AppHandle, event: TranslateChunkEvent) {
 /// Rejects plaintext-HTTP public endpoints (and malformed URLs) before an
 /// API key or user text leaves the machine. Local Hunyuan talks to its own
 /// loopback sidecar and is exempt.
-pub(super) fn validate_provider_endpoint(provider: &ProviderConfig) -> Result<(), String> {
+pub(super) fn validate_provider_endpoint(provider: &ProviderConfig) -> AppResult<()> {
     match provider.kind {
         ProviderKind::LocalHunyuan => Ok(()),
         _ => validate_remote_endpoint(&provider.base_url, "翻译接口"),

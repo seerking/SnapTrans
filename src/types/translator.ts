@@ -56,11 +56,26 @@ export interface AppConfig {
   providers: ProviderConfig[];
 }
 
+/** Structured IPC error from the Rust side (`crate::error::AppError`). */
+export type AppErrorCode =
+  | "network"
+  | "auth"
+  | "engine"
+  | "config"
+  | "download"
+  | "io"
+  | "internal";
+
+export interface IpcError {
+  code: AppErrorCode | string;
+  message: string;
+}
+
 export interface TranslateChunkEvent {
   requestId: string;
   delta: string;
   done: boolean;
-  error?: string;
+  error?: IpcError | string;
 }
 
 export interface OcrRegion {
