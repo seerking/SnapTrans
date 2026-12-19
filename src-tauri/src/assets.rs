@@ -1,6 +1,6 @@
 //! Pinned third-party assets and remote-endpoint validation.
 //!
-//! Everything SnapTrans downloads and then executes or loads (llama.cpp
+//! Everything Yida downloads and then executes or loads (llama.cpp
 //! binaries, the RapidOCR sidecar, the Hunyuan GGUF model) is pinned here to
 //! an exact version, byte size, and SHA-256 digest. Mirrors/proxies are only
 //! a transport accelerator: bytes are trusted solely because they match the
@@ -176,7 +176,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "snaptrans-assets-test-{}-{}.bin",
+            "yida-assets-test-{}-{}.bin",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::SeqCst)
         ));

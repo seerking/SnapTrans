@@ -70,7 +70,7 @@ async fn check_for_update_inner(app: &AppHandle) -> AppResult<UpdateInfo> {
         Some(u) => {
             let latest_version = u.version.trim().trim_start_matches(['v', 'V']).to_string();
             let release_url = format!(
-                "https://github.com/seerking/SnapTrans/releases/tag/v{}",
+                "https://github.com/seerking/Yida/releases/tag/v{}",
                 latest_version
             );
             Ok(UpdateInfo {
@@ -80,7 +80,7 @@ async fn check_for_update_inner(app: &AppHandle) -> AppResult<UpdateInfo> {
                 release_notes: u.body.clone().unwrap_or_default(),
                 release_url,
                 download_url: Some(u.download_url.to_string()),
-                asset_name: Some(format!("SnapTrans-{}-setup.exe", latest_version)),
+                asset_name: Some(format!("Yida-{}-setup.exe", latest_version)),
                 asset_size: None,
             })
         }
@@ -89,7 +89,7 @@ async fn check_for_update_inner(app: &AppHandle) -> AppResult<UpdateInfo> {
             current_version: current_version.clone(),
             latest_version: current_version,
             release_notes: String::new(),
-            release_url: "https://github.com/seerking/SnapTrans/releases/latest".to_string(),
+            release_url: "https://github.com/seerking/Yida/releases/latest".to_string(),
             download_url: None,
             asset_name: None,
             asset_size: None,

@@ -153,8 +153,12 @@ mod win_autostart {
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     const APP_COMPAT_LAYERS_SUBKEY: &str =
         r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
-    const VALUE_NAME: &str = "SnapTrans";
-    const TASK_NAME: &str = "SnapTransAutostart";
+    const VALUE_NAME: &str = "Yida";
+    const TASK_NAME: &str = "YidaAutostart";
+    // Pre-rename autostart entries; removed whenever autostart is
+    // reconciled so the old exe is not launched alongside Yida.
+    const LEGACY_VALUE_NAME: &str = "SnapTrans";
+    const LEGACY_TASK_NAME: &str = "SnapTransAutostart";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -235,8 +239,12 @@ mod win_autostart {
     }
 
     fn clear_startup_approved_entry(ensure_enabled: bool) {
+        clear_startup_approved_entry_for(VALUE_NAME, ensure_enabled);
+    }
+
+    fn clear_startup_approved_entry_for(name: &str, ensure_enabled: bool) {
         let subkey_w = to_wide(STARTUP_APPROVED_SUBKEY);
-        let value_w = to_wide(VALUE_NAME);
+        let value_w = to_wide(name);
 
         unsafe {
             let mut hkey = HKEY::default();
@@ -317,7 +325,11 @@ mod win_autostart {
     }
 
     fn delete_scheduled_task() {
-        let _ = run_schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]);
+        delete_scheduled_task_named(TASK_NAME);
+    }
+
+    fn delete_scheduled_task_named(name: &str) {
+        let _ = run_schtasks(&["/Delete", "/TN", name, "/F"]);
     }
 
     fn write_run_key(command: &str) -> Result<(), String> {
@@ -366,15 +378,19 @@ mod win_autostart {
         }
 
         if is_startup_approved_disabled() {
-            return Err("系统启动管理器已禁用 SnapTrans，请在任务管理器「启动应用」中启用".into());
+            return Err("系统启动管理器已禁用 Yida，请在任务管理器「启动应用」中启用".into());
         }
 
         Ok(())
     }
 
     fn delete_run_key() {
+        delete_run_key_named(VALUE_NAME);
+    }
+
+    fn delete_run_key_named(name: &str) {
         let subkey_w = to_wide(RUN_SUBKEY);
-        let value_w = to_wide(VALUE_NAME);
+        let value_w = to_wide(name);
 
         unsafe {
             let mut hkey = HKEY::default();
@@ -391,10 +407,16 @@ mod win_autostart {
                 let _ = RegCloseKey(hkey);
             }
         }
-        clear_startup_approved_entry(false);
+        clear_startup_approved_entry_for(name, false);
+    }
+
+    fn cleanup_legacy_autostart() {
+        delete_run_key_named(LEGACY_VALUE_NAME);
+        delete_scheduled_task_named(LEGACY_TASK_NAME);
     }
 
     pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+        cleanup_legacy_autostart();
         if !enabled {
             delete_run_key();
             delete_scheduled_task();
@@ -414,7 +436,7 @@ mod win_autostart {
                 }
                 Err(_) => {
                     return Err(
-                        "检测到程序设置了「以管理员身份运行」，Windows 会静默拦截普通开机自启。请以管理员身份运行一次 SnapTrans 后重新勾选，或取消程序属性中的「以管理员身份运行」。"
+                        "检测到程序设置了「以管理员身份运行」，Windows 会静默拦截普通开机自启。请以管理员身份运行一次 Yida 后重新勾选，或取消程序属性中的「以管理员身份运行」。"
                             .into(),
                     );
                 }

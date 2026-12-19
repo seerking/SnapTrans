@@ -534,7 +534,7 @@ pub fn save_bgra8_to_png(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let path = dir.join(format!("SnapTrans_{ts}.png"));
+    let path = dir.join(format!("Yida_{ts}.png"));
 
     let mut rgb = Vec::with_capacity(pixel_count * 3);
     for px in bgra[..pixel_count * 4].chunks_exact(4) {
@@ -686,7 +686,7 @@ pub fn simulate_paste_shortcut() -> Result<(), String> {
     Ok(())
 }
 
-/// Returns true if the current foreground window belongs to SnapTrans itself.
+/// Returns true if the current foreground window belongs to Yida itself.
 #[cfg(target_os = "windows")]
 pub fn is_foreground_our_process() -> bool {
     use windows::Win32::System::Threading::GetCurrentProcessId;

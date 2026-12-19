@@ -3756,34 +3756,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
-name = "snaptrans"
-version = "0.8.3"
-dependencies = [
- "aes-gcm",
- "argon2",
- "base64 0.22.1",
- "futures-util",
- "getrandom 0.4.4",
- "png",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sevenz-rust",
- "sha2 0.11.3",
- "tauri",
- "tauri-build",
- "tauri-plugin-clipboard-manager",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-single-instance",
- "tauri-plugin-updater",
- "thiserror 2.0.21",
- "tokio",
- "windows",
- "zeroize",
- "zip",
-]
-
-[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5651,6 +5623,34 @@ name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
+
+[[package]]
+name = "yida"
+version = "0.8.3"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "base64 0.22.1",
+ "futures-util",
+ "getrandom 0.4.4",
+ "png",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sevenz-rust",
+ "sha2 0.11.3",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-clipboard-manager",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-updater",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows",
+ "zeroize",
+ "zip",
+]
 
 [[package]]
 name = "yoke"

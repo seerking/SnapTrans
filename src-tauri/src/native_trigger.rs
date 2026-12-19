@@ -43,7 +43,7 @@ mod win_impl {
     static CURRENT_SIZE: AtomicU32 = AtomicU32::new(36);
 
     fn class_name_wide() -> Vec<u16> {
-        "SnapTransNativeTrigger\0".encode_utf16().collect()
+        "YidaNativeTrigger\0".encode_utf16().collect()
     }
 
     /// Computes signed distance to a rounded box centered at `(0, 0)` with half-extents `(hx, hy)` and corner radius `r`.
@@ -127,7 +127,7 @@ mod win_impl {
             }
         }
 
-        // 2. Composite SnapTrans icon centered inside the card using bilinear sampling
+        // 2. Composite Yida icon centered inside the card using bilinear sampling
         if let Some(icon) = app.default_window_icon() {
             let iw = icon.width() as usize;
             let ih = icon.height() as usize;

@@ -1,12 +1,12 @@
 [package]
-name = "snaptrans"
+name = "yida"
 version = "0.8.3"
-description = "SnapTrans (秒译) - Lightweight Windows screenshot OCR & LLM desktop translator"
+description = "Yida (译达) - Lightweight Windows screenshot OCR & LLM desktop translator"
 authors = ["seerking"]
 edition = "2021"
 
 [lib]
-name = "snaptrans_lib"
+name = "yida_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

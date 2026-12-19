@@ -50,7 +50,7 @@ pub async fn capture_selection_text_inner(
             let _ = app.run_on_main_thread(move || {
                 show_main_window_at(&app_show, anchor);
             });
-            let _ = app.emit("snaptrans:incoming-text", selected.clone());
+            let _ = app.emit("yida:incoming-text", selected.clone());
             return Ok(selected);
         }
         capture::uia::UiaReadResult::Unavailable
@@ -120,7 +120,7 @@ pub async fn capture_selection_text_inner(
         let _ = app.run_on_main_thread(move || {
             show_main_window_at(&app_show, anchor);
         });
-        let _ = app.emit("snaptrans:incoming-text", selected.clone());
+        let _ = app.emit("yida:incoming-text", selected.clone());
     }
 
     Ok(selected)
@@ -255,7 +255,7 @@ pub async fn trigger_radial_action_inner(
             let _ = app.run_on_main_thread(move || {
                 show_main_window_at(&app_show, anchor);
             });
-            let _ = app.emit("snaptrans:error", err);
+            let _ = app.emit("yida:error", err);
             return Ok(());
         }
     };
@@ -266,7 +266,7 @@ pub async fn trigger_radial_action_inner(
             let _ = app.run_on_main_thread(move || {
                 show_main_window_at(&app_show, anchor);
             });
-            let _ = app.emit("snaptrans:incoming-text", selected);
+            let _ = app.emit("yida:incoming-text", selected);
         }
         QuickAction::Explain | QuickAction::Polish | QuickAction::Summarize => {
             let app_show = app.clone();
@@ -274,7 +274,7 @@ pub async fn trigger_radial_action_inner(
                 show_main_window_at(&app_show, anchor);
             });
             let _ = app.emit(
-                "snaptrans:incoming-action",
+                "yida:incoming-action",
                 IncomingActionPayload {
                     text: selected,
                     action,
@@ -282,7 +282,7 @@ pub async fn trigger_radial_action_inner(
             );
         }
         QuickAction::Speak => {
-            let _ = app.emit_to("main", "snaptrans:speak-text", selected);
+            let _ = app.emit_to("main", "yida:speak-text", selected);
         }
         QuickAction::Copy => {
             let state = app.state::<AppState>();
@@ -292,7 +292,7 @@ pub async fn trigger_radial_action_inner(
                 let _ = app.run_on_main_thread(move || {
                     show_main_window_at(&app_show, anchor);
                 });
-                let _ = app.emit("snaptrans:error", format!("写入剪贴板失败: {err}"));
+                let _ = app.emit("yida:error", format!("写入剪贴板失败: {err}"));
                 return Ok(());
             }
             state

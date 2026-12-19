@@ -59,7 +59,7 @@ if (arg === "--check") {
     console.log(`${arg}  ${file}`);
   }
   console.log(
-    `\nDone. Remember to update src-tauri/Cargo.lock (cargo update -p snaptrans) if present.`,
+    `\nDone. Remember to update src-tauri/Cargo.lock (cargo update -p yida) if present.`,
   );
 } else {
   console.error("Usage: node scripts/bump-version.mjs <x.y.z> | --check");

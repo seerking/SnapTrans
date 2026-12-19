@@ -62,7 +62,7 @@ pub async fn paste_text_to_active_window(
     });
     let _ = hide_rx.await;
 
-    // Poll briefly until foreground is no longer SnapTrans (up to 150ms)
+    // Poll briefly until foreground is no longer Yida (up to 150ms)
     for _ in 0..10 {
         tokio::time::sleep(Duration::from_millis(15)).await;
         if !capture::is_foreground_our_process() {

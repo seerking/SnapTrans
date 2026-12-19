@@ -7,7 +7,7 @@
 
 ## 下载资产完整性
 
-SnapTrans 会按需下载本地推理引擎（llama.cpp）、离线 OCR 引擎（RapidOCR-json）
+Yida 会按需下载本地推理引擎（llama.cpp）、离线 OCR 引擎（RapidOCR-json）
 与混元翻译模型。这些资产的版本、大小与 SHA-256 固定在
 `src-tauri/src/assets.rs` 中，下载后（无论走官方源还是镜像加速）都会先校验
 大小与 SHA-256，校验不通过的文件会被删除并报错，绝不解压执行。
@@ -27,7 +27,8 @@ SnapTrans 会按需下载本地推理引擎（llama.cpp）、离线 OCR 引擎�
 - 同步内容是完整配置 JSON（含内存中解密的 API Key），但上传前先在本地用
   用户密码加密：Argon2id（64 MiB、t=3、p=1、随机盐）派生密钥 +
   AES-256-GCM（随机 nonce，信封头作附加认证数据）。GitHub 上只存密文
-  `snaptrans-config.json.enc`，仓库必须设为私有。
+  `yida-config.json.enc`（改名前为 `snaptrans-config.json.enc`，新版兼容
+  读取并继续写入已有文件），仓库必须设为私有。
 - 本机同步 Token（PAT）与可选记住的加密密码经 DPAPI 加密落盘、传给前端
   前脱敏；二者都**不会**包含在上传的明文里——每台电脑各自填 PAT，
   泄露同步密码不等于拿到 GitHub 访问权，泄露 PAT 也解不开配置。

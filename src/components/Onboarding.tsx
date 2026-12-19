@@ -113,7 +113,7 @@ export function Onboarding({ onClose }: { onClose: () => void }) {
         <div className="mb-3 flex items-start justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-              欢迎使用 SnapTrans · 秒译
+              欢迎使用 Yida · 译达
             </h2>
             <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
               第 {step + 1} / 3 步

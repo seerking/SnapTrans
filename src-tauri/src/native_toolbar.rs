@@ -93,7 +93,7 @@ mod win_impl {
     static CURRENT_H: AtomicU32 = AtomicU32::new(46);
 
     fn class_name_wide() -> Vec<u16> {
-        "SnapTransNativeToolbar\0".encode_utf16().collect()
+        "YidaNativeToolbar\0".encode_utf16().collect()
     }
 
     fn is_dark_theme(app: &AppHandle) -> bool {

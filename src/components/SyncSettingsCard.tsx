@@ -339,7 +339,7 @@ export function SyncSettingsCard() {
         <input
           value={repoDraft}
           onChange={(e) => setRepoDraft(e.target.value)}
-          placeholder="例如 seerking/snaptrans-config"
+          placeholder="例如 seerking/yida-config"
           className={inputClass}
           aria-label="同步仓库"
         />

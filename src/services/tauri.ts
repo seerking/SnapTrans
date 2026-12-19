@@ -22,12 +22,15 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-const LOCAL_STORAGE_KEY = "snaptrans_config_v1";
+const LOCAL_STORAGE_KEY = "yida_config_v1";
+const LEGACY_LOCAL_STORAGE_KEY = "snaptrans_config_v1";
 
 export async function loadConfig(): Promise<AppConfig> {
   if (!isTauriRuntime()) {
     try {
-      const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+      const raw =
+        localStorage.getItem(LOCAL_STORAGE_KEY) ??
+        localStorage.getItem(LEGACY_LOCAL_STORAGE_KEY);
       return raw ? { ...DEFAULT_CONFIG, ...JSON.parse(raw) } : DEFAULT_CONFIG;
     } catch {
       return DEFAULT_CONFIG;
@@ -115,7 +118,7 @@ export async function checkUpdate(): Promise<UpdateInfo> {
       currentVersion: "0.8.3",
       latestVersion: "0.8.3",
       releaseNotes: "当前为浏览器预览模式",
-      releaseUrl: "https://github.com/seerking/SnapTrans/releases",
+      releaseUrl: "https://github.com/seerking/Yida/releases",
     };
   }
   return invoke<UpdateInfo>("check_update");
@@ -144,7 +147,7 @@ export async function requestTranslation(params: {
       const delta = demoText.slice(i - 4, i);
       const done = i >= demoText.length;
       window.dispatchEvent(
-        new CustomEvent<TranslateChunkEvent>("snaptrans:chunk", {
+        new CustomEvent<TranslateChunkEvent>("yida:chunk", {
           detail: { requestId: params.requestId, delta, done },
         })
       );
@@ -178,7 +181,7 @@ export async function requestRefinement(params: {
       const delta = demoText.slice(i - 4, i);
       const done = i >= demoText.length;
       window.dispatchEvent(
-        new CustomEvent<TranslateChunkEvent>("snaptrans:chunk", {
+        new CustomEvent<TranslateChunkEvent>("yida:chunk", {
           detail: { requestId: params.requestId, delta, done },
         })
       );
@@ -212,7 +215,7 @@ export async function requestQuickAction(params: {
       const delta = demoText.slice(i - 4, i);
       const done = i >= demoText.length;
       window.dispatchEvent(
-        new CustomEvent<TranslateChunkEvent>("snaptrans:chunk", {
+        new CustomEvent<TranslateChunkEvent>("yida:chunk", {
           detail: { requestId: params.requestId, delta, done },
         })
       );
@@ -237,8 +240,8 @@ export async function subscribeTranslateChunks(
     const listener = (ev: Event) => {
       handler((ev as CustomEvent<TranslateChunkEvent>).detail);
     };
-    window.addEventListener("snaptrans:chunk", listener);
-    return () => window.removeEventListener("snaptrans:chunk", listener);
+    window.addEventListener("yida:chunk", listener);
+    return () => window.removeEventListener("yida:chunk", listener);
   }
   return listen<TranslateChunkEvent>("translate:chunk", (event) => {
     handler(event.payload);
@@ -251,7 +254,7 @@ export async function subscribeIncomingText(
   if (!isTauriRuntime()) {
     return () => {};
   }
-  return listen<string>("snaptrans:incoming-text", (event) => {
+  return listen<string>("yida:incoming-text", (event) => {
     handler(event.payload);
   });
 }
@@ -262,7 +265,7 @@ export async function subscribeIncomingAction(
   if (!isTauriRuntime()) {
     return () => {};
   }
-  return listen<IncomingActionEvent>("snaptrans:incoming-action", (event) => {
+  return listen<IncomingActionEvent>("yida:incoming-action", (event) => {
     handler(event.payload);
   });
 }
@@ -273,7 +276,7 @@ export async function subscribeSpeakText(
   if (!isTauriRuntime()) {
     return () => {};
   }
-  return listen<string>("snaptrans:speak-text", (event) => {
+  return listen<string>("yida:speak-text", (event) => {
     handler(event.payload);
   });
 }
@@ -295,7 +298,7 @@ export async function subscribeSystemError(
   if (!isTauriRuntime()) {
     return () => {};
   }
-  return listen<string>("snaptrans:error", (event) => {
+  return listen<string>("yida:error", (event) => {
     handler(event.payload);
   });
 }
@@ -304,7 +307,7 @@ export async function subscribeOpenSettings(
   handler: () => void
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
-  return listen("snaptrans:open-settings", () => handler());
+  return listen("yida:open-settings", () => handler());
 }
 
 export async function subscribeConfigUpdated(
@@ -451,7 +454,7 @@ export async function subscribeOcrExtracted(
   handler: (event: OcrExtractedEvent) => void
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
-  return listen<OcrExtractedEvent>("snaptrans:ocr-extracted", (event) => {
+  return listen<OcrExtractedEvent>("yida:ocr-extracted", (event) => {
     handler(event.payload);
   });
 }

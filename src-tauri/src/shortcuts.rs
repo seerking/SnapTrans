@@ -56,7 +56,7 @@ pub fn reload_shortcuts(app: &AppHandle, shortcuts: &ShortcutConfig) -> Result<(
                         let _ = handle.run_on_main_thread(move || {
                             commands::show_main_window(&show_handle);
                         });
-                        let _ = tauri::Emitter::emit(&handle, "snaptrans:error", err);
+                        let _ = tauri::Emitter::emit(&handle, "yida:error", err);
                     }
                 });
             }

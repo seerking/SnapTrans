@@ -60,7 +60,7 @@ pub async fn export_diagnostics(app: AppHandle, state: State<'_, AppState>) -> A
 
     let now = SystemTime::now();
     let report = format!(
-        "SnapTrans 诊断报告\n\
+        "Yida 诊断报告\n\
          ==================\n\
          生成时间 (UTC): {}\n\
          版本: {}\n\
@@ -103,7 +103,7 @@ pub async fn export_diagnostics(app: AppHandle, state: State<'_, AppState>) -> A
         .map_err(|e| AppError::io(format!("无法获取导出目录: {e}")))?;
     fs::create_dir_all(&out_dir).map_err(|e| AppError::io(format!("创建导出目录失败: {e}")))?;
     let out_path = out_dir.join(format!(
-        "snaptrans-diagnostics-{}.txt",
+        "yida-diagnostics-{}.txt",
         logging::filename_timestamp(now)
     ));
     fs::write(&out_path, report).map_err(|e| AppError::io(format!("写入诊断报告失败: {e}")))?;

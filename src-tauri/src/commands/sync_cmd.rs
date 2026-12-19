@@ -2,7 +2,7 @@
 //!
 //! The full config (API keys decrypted in memory) is encrypted with a
 //! user-chosen password ([`crate::sync_crypto`]: Argon2id +
-//! AES-256-GCM) and stored as `snaptrans-config.json.enc` in a private
+//! AES-256-GCM) and stored as `yida-config.json.enc` in a private
 //! GitHub repository the user controls, via the Contents API with a
 //! fine-grained PAT scoped to that one repository.
 //!
@@ -34,7 +34,15 @@ use crate::logging;
 use crate::providers::shared_http_client;
 use crate::sync_crypto::{self, SyncCryptoError};
 
-const SYNC_FILE_PATH: &str = "snaptrans-config.json.enc";
+const SYNC_FILE_PATH: &str = "yida-config.json.enc";
+/// Pre-rename (SnapTrans) sync file name. Downloads fall back to it,
+/// and uploads keep writing it when it is the file that already
+/// exists, so mixed old/new installs keep syncing the same file.
+const LEGACY_SYNC_FILE_PATH: &str = "snaptrans-config.json.enc";
+/// Pre-rename default sync repository. When it already exists (and
+/// the new-name repo does not), login keeps using it instead of
+/// creating a second repo and orphaning the synced config.
+const LEGACY_SYNC_REPO_NAME: &str = "snaptrans-config";
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Minimum encryption-password length enforced on upload. The
@@ -87,7 +95,7 @@ pub(crate) fn parse_sync_repo(input: &str) -> AppResult<(String, String)> {
         (Some(owner), Some(repo), None) => (owner, repo),
         _ => {
             return Err(AppError::config(
-                "同步仓库格式不正确，请填写 owner/repo（例如 seerking/snaptrans-config）",
+                "同步仓库格式不正确，请填写 owner/repo（例如 seerking/yida-config）",
             ))
         }
     };
@@ -102,14 +110,14 @@ pub(crate) fn parse_sync_repo(input: &str) -> AppResult<(String, String)> {
     };
     if !valid_part(owner) || !valid_part(repo) || owner.starts_with('-') || owner.ends_with('-') {
         return Err(AppError::config(
-            "同步仓库格式不正确，请填写 owner/repo（例如 seerking/snaptrans-config）",
+            "同步仓库格式不正确，请填写 owner/repo（例如 seerking/yida-config）",
         ));
     }
     Ok((owner.to_string(), repo.to_string()))
 }
 
-fn contents_url(owner: &str, repo: &str) -> String {
-    format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{SYNC_FILE_PATH}")
+fn contents_url(owner: &str, repo: &str, path: &str) -> String {
+    format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{path}")
 }
 
 /// Snapshot of the sync-relevant settings, taken under the config
@@ -197,10 +205,13 @@ async fn send(req: reqwest::RequestBuilder) -> AppResult<reqwest::Response> {
 /// the contents endpoint); other failures are mapped errors. Note
 /// GitHub also returns 404 when the PAT cannot see the repo at all,
 /// which the upload path surfaces on its PUT.
-async fn fetch_remote_file(settings: &SyncSettings) -> AppResult<Option<serde_json::Value>> {
+async fn fetch_remote_file_at(
+    settings: &SyncSettings,
+    path: &str,
+) -> AppResult<Option<serde_json::Value>> {
     let resp = send(github_request(
         reqwest::Method::GET,
-        &contents_url(&settings.owner, &settings.repo),
+        &contents_url(&settings.owner, &settings.repo, path),
         &settings.token,
     ))
     .await?;
@@ -216,6 +227,21 @@ async fn fetch_remote_file(settings: &SyncSettings) -> AppResult<Option<serde_js
         .await
         .map_err(|_| AppError::network("GitHub 返回的数据无法解析，请稍后重试"))?;
     Ok(Some(body))
+}
+
+/// Fetches the sync file, preferring the current name and falling
+/// back to the pre-rename name. Returns the path that was found so
+/// uploads update the same file old installs read.
+async fn fetch_remote_file(
+    settings: &SyncSettings,
+) -> AppResult<Option<(&'static str, serde_json::Value)>> {
+    if let Some(body) = fetch_remote_file_at(settings, SYNC_FILE_PATH).await? {
+        return Ok(Some((SYNC_FILE_PATH, body)));
+    }
+    if let Some(body) = fetch_remote_file_at(settings, LEGACY_SYNC_FILE_PATH).await? {
+        return Ok(Some((LEGACY_SYNC_FILE_PATH, body)));
+    }
+    Ok(None)
 }
 
 /// Builds the plaintext that gets encrypted for upload: the complete
@@ -352,13 +378,17 @@ async fn do_upload(app: &AppHandle, state: &AppState, password: &str) -> AppResu
     // a concurrent upload from another machine yields 409 instead of
     // silently clobbering it.
     let existing = fetch_remote_file(&settings).await?;
+    let upload_path = existing
+        .as_ref()
+        .map(|(path, _)| *path)
+        .unwrap_or(SYNC_FILE_PATH);
     let sha = existing
         .as_ref()
-        .and_then(|body| body.get("sha"))
+        .and_then(|(_, body)| body.get("sha"))
         .and_then(|sha| sha.as_str())
         .map(|sha| sha.to_string());
     let mut payload = serde_json::json!({
-        "message": "SnapTrans 配置同步",
+        "message": "Yida 配置同步",
         "content": BASE64.encode(envelope.as_bytes()),
     });
     if let Some(sha) = sha {
@@ -367,7 +397,7 @@ async fn do_upload(app: &AppHandle, state: &AppState, password: &str) -> AppResu
     let resp = send(
         github_request(
             reqwest::Method::PUT,
-            &contents_url(&settings.owner, &settings.repo),
+            &contents_url(&settings.owner, &settings.repo, upload_path),
             &settings.token,
         )
         .json(&payload),
@@ -401,7 +431,7 @@ async fn do_download(app: &AppHandle, state: &AppState, password: &str) -> AppRe
     let local = snapshot_config(state)?;
     let settings = sync_settings(&local)?;
 
-    let body = fetch_remote_file(&settings).await?.ok_or_else(|| {
+    let (_, body) = fetch_remote_file(&settings).await?.ok_or_else(|| {
         AppError::config(
             "远端仓库中还没有同步文件（或 PAT 无权访问该仓库）：请先在另一台电脑上点「上传到 GitHub」，并确认 PAT 已授权该仓库",
         )
@@ -434,7 +464,7 @@ async fn do_download(app: &AppHandle, state: &AppState, password: &str) -> AppRe
     );
 
     let downloaded: AppConfig = serde_json::from_slice(&plaintext).map_err(|_| {
-        AppError::config("解密后的内容不是有效的 SnapTrans 配置，已取消下载以免覆盖本机配置")
+        AppError::config("解密后的内容不是有效的 Yida 配置，已取消下载以免覆盖本机配置")
     })?;
     drop(plaintext);
 
@@ -537,7 +567,7 @@ pub fn spawn_sync_auto_pull(app: AppHandle) {
 // ---------------------------------------------------------------------------
 // GitHub Device Flow sign-in (OAuth App, public client id, no secret).
 // The user authorizes in the browser with a short code; we poll for an
-// access token, then auto-derive `{login}/snaptrans-config` (creating
+// access token, then auto-derive `{login}/yida-config` (creating
 // the private repo if needed) and reuse the encrypted sync above.
 // Scope is `repo` (GitHub OAuth cannot scope to one repository like a
 // fine-grained PAT can); the token is DPAPI-stored and never logged.
@@ -547,7 +577,7 @@ const OAUTH_CLIENT_ID: &str = "Ov23lijLUVnEzMGtBTw0";
 const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 const ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 const DEVICE_VERIFICATION_URI: &str = "https://github.com/login/device";
-const SYNC_REPO_NAME: &str = "snaptrans-config";
+const SYNC_REPO_NAME: &str = "yida-config";
 
 struct PendingLogin {
     device_code: String,
@@ -639,9 +669,13 @@ fn parse_token_response(body: &serde_json::Value) -> AppResult<TokenPoll> {
     }
 }
 
-/// `{login}/snaptrans-config`, validating the login charset so the
+/// `{login}/yida-config`, validating the login charset so the
 /// slug is safe to embed in API URLs (same rule as `parse_sync_repo`).
 fn derive_sync_repo(login: &str) -> AppResult<String> {
+    derive_sync_repo_named(login, SYNC_REPO_NAME)
+}
+
+fn derive_sync_repo_named(login: &str, repo_name: &str) -> AppResult<String> {
     let valid = !login.is_empty()
         && login.len() <= 39
         && !login.starts_with('-')
@@ -650,7 +684,7 @@ fn derive_sync_repo(login: &str) -> AppResult<String> {
     if !valid {
         return Err(AppError::auth("GitHub 返回的用户名异常，已取消登录"));
     }
-    Ok(format!("{login}/{SYNC_REPO_NAME}"))
+    Ok(format!("{login}/{repo_name}"))
 }
 
 fn parse_github_user(body: &serde_json::Value) -> AppResult<(String, String)> {
@@ -763,27 +797,47 @@ pub fn github_login_cancel() {
     }
 }
 
-/// Ensures `{login}/snaptrans-config` exists and is private, creating
-/// it (auto-init) when missing. Refuses to sync into a public repo.
-async fn ensure_sync_repo(token: &str, login: &str) -> AppResult<String> {
-    let repo_slug = derive_sync_repo(login)?;
+/// `Ok(None)` = repo does not exist (404); `Ok(Some(true))` =
+/// private; `Ok(Some(false))` = exists but not private.
+async fn repo_visibility(token: &str, repo_slug: &str) -> AppResult<Option<bool>> {
     let repo_url = format!("{GITHUB_API_BASE}/repos/{repo_slug}");
     let resp = send(github_request(reqwest::Method::GET, &repo_url, token)).await?;
     let status = resp.status();
-    if status.is_success() {
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|_| AppError::network("GitHub 返回的数据无法解析，请稍后重试"))?;
-        return match repo_is_private(&body) {
-            Some(true) => Ok(repo_slug),
-            _ => Err(AppError::config(format!(
-                "仓库 {repo_slug} 不是私有仓库，已取消同步以免泄漏加密配置；请将其改为 Private 或改名后重试"
-            ))),
-        };
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
     }
-    if status != reqwest::StatusCode::NOT_FOUND {
+    if !status.is_success() {
         return Err(github_status_error(status, is_rate_limited(&resp)));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| AppError::network("GitHub 返回的数据无法解析，请稍后重试"))?;
+    Ok(Some(repo_is_private(&body) == Some(true)))
+}
+
+fn public_repo_error(repo_slug: &str) -> AppError {
+    AppError::config(format!(
+        "仓库 {repo_slug} 不是私有仓库，已取消同步以免泄漏加密配置；请将其改为 Private 或改名后重试"
+    ))
+}
+
+/// Ensures the sync repo exists and is private, creating
+/// `{login}/yida-config` (auto-init) when missing. A pre-rename
+/// `{login}/snaptrans-config` private repo is reused as-is so the
+/// already-synced config is not orphaned. Refuses public repos.
+async fn ensure_sync_repo(token: &str, login: &str) -> AppResult<String> {
+    let repo_slug = derive_sync_repo(login)?;
+    match repo_visibility(token, &repo_slug).await? {
+        Some(true) => return Ok(repo_slug),
+        Some(false) => return Err(public_repo_error(&repo_slug)),
+        None => {}
+    }
+    // Rename compat: keep using the legacy repo when it exists.
+    let legacy_slug = derive_sync_repo_named(login, LEGACY_SYNC_REPO_NAME)?;
+    if repo_visibility(token, &legacy_slug).await? == Some(true) {
+        logging::info("sync.repo_legacy_reused", &[("repo", &legacy_slug)]);
+        return Ok(legacy_slug);
     }
     let resp = send(
         github_request(
@@ -795,7 +849,7 @@ async fn ensure_sync_repo(token: &str, login: &str) -> AppResult<String> {
             "name": SYNC_REPO_NAME,
             "private": true,
             "auto_init": true,
-            "description": "SnapTrans encrypted config sync (private)",
+            "description": "Yida encrypted config sync (private)",
         })),
     )
     .await?;
@@ -806,15 +860,8 @@ async fn ensure_sync_repo(token: &str, login: &str) -> AppResult<String> {
     }
     if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
         // Created concurrently (or name taken): re-check visibility.
-        let resp = send(github_request(reqwest::Method::GET, &repo_url, token)).await?;
-        if resp.status().is_success() {
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|_| AppError::network("GitHub 返回的数据无法解析，请稍后重试"))?;
-            if repo_is_private(&body) == Some(true) {
-                return Ok(repo_slug);
-            }
+        if repo_visibility(token, &repo_slug).await? == Some(true) {
+            return Ok(repo_slug);
         }
         return Err(AppError::config(format!(
             "无法创建私有仓库 {repo_slug}（名称可能已被占用），请检查后重试"
@@ -956,16 +1003,16 @@ mod tests {
     #[test]
     fn parse_repo_accepts_slug_and_pasted_urls() {
         assert_eq!(
-            parse_sync_repo("seerking/snaptrans-config").unwrap(),
-            ("seerking".into(), "snaptrans-config".into())
+            parse_sync_repo("seerking/yida-config").unwrap(),
+            ("seerking".into(), "yida-config".into())
         );
         assert_eq!(
-            parse_sync_repo("  https://github.com/seerking/snaptrans-config.git ").unwrap(),
-            ("seerking".into(), "snaptrans-config".into())
+            parse_sync_repo("  https://github.com/seerking/yida-config.git ").unwrap(),
+            ("seerking".into(), "yida-config".into())
         );
         assert_eq!(
-            parse_sync_repo("github.com/seerking/snaptrans-config/").unwrap(),
-            ("seerking".into(), "snaptrans-config".into())
+            parse_sync_repo("github.com/seerking/yida-config/").unwrap(),
+            ("seerking".into(), "yida-config".into())
         );
     }
 
@@ -990,7 +1037,7 @@ mod tests {
     fn upload_plaintext_excludes_sync_secrets_but_keeps_api_keys() {
         let mut cfg = AppConfig::default();
         cfg.providers[1].api_key = "sk-real-key".into();
-        cfg.sync_repo = "seerking/snaptrans-config".into();
+        cfg.sync_repo = "seerking/yida-config".into();
         cfg.sync_token = "github_pat_secret".into();
         cfg.sync_password = "remembered-password".into();
         let plaintext = build_upload_plaintext(&cfg, 123).unwrap();
@@ -1013,7 +1060,7 @@ mod tests {
         downloaded.sync_password = "remote-password".into();
 
         let mut local = AppConfig::default();
-        local.sync_repo = "seerking/snaptrans-config".into();
+        local.sync_repo = "seerking/yida-config".into();
         local.sync_token = "local-token".into();
         local.sync_auto_pull = false;
         local.sync_remember_password = true;
@@ -1022,7 +1069,7 @@ mod tests {
         let merged = prepare_downloaded_config(downloaded, &local, 999).unwrap();
         assert_eq!(merged.providers[1].api_key, "sk-from-remote");
         assert!(merged.providers[1].has_api_key);
-        assert_eq!(merged.sync_repo, "seerking/snaptrans-config");
+        assert_eq!(merged.sync_repo, "seerking/yida-config");
         assert_eq!(merged.sync_token, "local-token");
         assert!(!merged.sync_auto_pull);
         assert!(merged.sync_remember_password);
@@ -1146,7 +1193,7 @@ mod tests {
     fn derive_repo_and_user_parsing() {
         assert_eq!(
             derive_sync_repo("seerking").unwrap(),
-            "seerking/snaptrans-config"
+            "seerking/yida-config"
         );
         for bad in ["", "-x", "x-", "a/b", "a b", "a.b"] {
             assert!(derive_sync_repo(bad).is_err(), "{bad:?}");

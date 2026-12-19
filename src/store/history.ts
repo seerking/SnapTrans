@@ -68,12 +68,16 @@ export function upsertHistoryEntry(
   return [...deduped, entry].slice(-maxItems);
 }
 
-const HISTORY_STORAGE_KEY = "snaptrans_history_v1";
+const HISTORY_STORAGE_KEY = "yida_history_v1";
+/** Pre-rename key, read as fallback so history survives the rename. */
+const LEGACY_HISTORY_STORAGE_KEY = "snaptrans_history_v1";
 export const MAX_HISTORY_ITEMS = 100;
 
 export function loadPersistedHistory(): HistoryItem[] {
   try {
-    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(HISTORY_STORAGE_KEY) ??
+      localStorage.getItem(LEGACY_HISTORY_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];

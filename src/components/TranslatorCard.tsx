@@ -498,11 +498,11 @@ export function TranslatorCard() {
         <div className="pointer-events-none flex items-center gap-2">
           <img
             src="/icon.png"
-            alt="SnapTrans"
+            alt="Yida"
             className="h-5 w-5 rounded-md shadow-xs"
           />
           <span className="text-sm font-semibold tracking-tight text-slate-800 dark:text-slate-100">
-            SnapTrans · 秒译
+            Yida · 译达
           </span>
         </div>
 
@@ -847,10 +847,10 @@ export function TranslatorCard() {
                   onClick={() => void translate()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-sky-500 to-teal-500 px-3 py-1 text-xs font-medium text-white shadow-xs transition hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-45"
                 
-                  aria-label="秒译（开始翻译）"
+                  aria-label="译达（开始翻译）"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  秒译
+                  译达
                 </button>
               )}
             </div>
