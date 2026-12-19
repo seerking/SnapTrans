@@ -215,7 +215,7 @@ mod win_impl {
         if screen_dc.is_invalid() {
             return;
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         if mem_dc.is_invalid() {
             ReleaseDC(None, screen_dc);
             return;
@@ -235,14 +235,14 @@ mod win_impl {
         };
 
         let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        if let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+        if let Ok(hbmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
             if !bits_ptr.is_null() {
                 std::ptr::copy_nonoverlapping(
                     pixels.as_ptr(),
                     bits_ptr as *mut u8,
                     pixels.len(),
                 );
-                let old = SelectObject(mem_dc, hbmp);
+                let old = SelectObject(mem_dc, hbmp.into());
                 let pt_src = POINT { x: 0, y: 0 };
                 let sz = SIZE {
                     cx: size as i32,
@@ -257,10 +257,10 @@ mod win_impl {
                 };
                 let _ = UpdateLayeredWindow(
                     hwnd,
-                    screen_dc,
+                    Some(screen_dc),
                     pt_dst.as_ref().map(|p| p as *const POINT),
                     Some(&sz),
-                    mem_dc,
+                    Some(mem_dc),
                     Some(&pt_src),
                     COLORREF(0),
                     Some(&blend),
@@ -268,7 +268,7 @@ mod win_impl {
                 );
                 SelectObject(mem_dc, old);
             }
-            let _ = DeleteObject(hbmp);
+            let _ = DeleteObject(hbmp.into());
         }
 
         let _ = DeleteDC(mem_dc);
@@ -285,7 +285,7 @@ mod win_impl {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_SETCURSOR => {
                 if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
-                    SetCursor(cursor);
+                    SetCursor(Some(cursor));
                 }
                 LRESULT(1)
             }
@@ -413,7 +413,7 @@ mod win_impl {
             paint_layered(hwnd, app, size, Some((px, py)), false);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                Some(HWND_TOPMOST),
                 px,
                 py,
                 size_i,

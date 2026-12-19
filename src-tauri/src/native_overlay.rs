@@ -133,19 +133,19 @@ mod win_impl {
                     let _ = DeleteDC(self.bright_dc);
                 }
                 if !self.bright_bmp.is_invalid() {
-                    let _ = DeleteObject(self.bright_bmp);
+                    let _ = DeleteObject(self.bright_bmp.into());
                 }
                 if !self.dim_dc.is_invalid() {
                     let _ = DeleteDC(self.dim_dc);
                 }
                 if !self.dim_bmp.is_invalid() {
-                    let _ = DeleteObject(self.dim_bmp);
+                    let _ = DeleteObject(self.dim_bmp.into());
                 }
                 if !self.back_dc.is_invalid() {
                     let _ = DeleteDC(self.back_dc);
                 }
                 if !self.back_bmp.is_invalid() {
-                    let _ = DeleteObject(self.back_bmp);
+                    let _ = DeleteObject(self.back_bmp.into());
                 }
             }
         }
@@ -187,7 +187,7 @@ mod win_impl {
         height: i32,
     ) -> Result<(HDC, HBITMAP, *mut u8), String> {
         unsafe {
-            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
             if mem_dc.is_invalid() {
                 return Err("CreateCompatibleDC 失败".into());
             }
@@ -204,16 +204,16 @@ mod win_impl {
                 ..Default::default()
             };
             let mut bits: *mut c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
                 .map_err(|e| format!("CreateDIBSection 失败: {e}"))?;
             if dib.is_invalid() || bits.is_null() {
                 if !dib.is_invalid() {
-                    let _ = DeleteObject(dib);
+                    let _ = DeleteObject(dib.into());
                 }
                 let _ = DeleteDC(mem_dc);
                 return Err("CreateDIBSection 返回无效句柄".into());
             }
-            SelectObject(mem_dc, dib);
+            SelectObject(mem_dc, dib.into());
             Ok((mem_dc, dib, bits as *mut u8))
         }
     }
@@ -242,7 +242,7 @@ mod win_impl {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = DeleteDC(bright_dc);
-                    let _ = DeleteObject(bright_bmp);
+                    let _ = DeleteObject(bright_bmp.into());
                     return Err(e);
                 }
             };
@@ -250,9 +250,9 @@ mod win_impl {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = DeleteDC(bright_dc);
-                    let _ = DeleteObject(bright_bmp);
+                    let _ = DeleteObject(bright_bmp.into());
                     let _ = DeleteDC(dim_dc);
-                    let _ = DeleteObject(dim_bmp);
+                    let _ = DeleteObject(dim_bmp.into());
                     return Err(e);
                 }
             };
@@ -507,10 +507,10 @@ mod win_impl {
                 0,
                 0,
                 0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                CLEARTYPE_QUALITY.0 as u32,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
                 (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
                 PCWSTR(face.as_ptr()),
             )
@@ -528,13 +528,13 @@ mod win_impl {
         unsafe {
             let brush: HBRUSH = CreateSolidBrush(fill_color);
             let pen: HPEN = CreatePen(PS_SOLID, border_width, border_color);
-            let old_b = SelectObject(dc, brush);
-            let old_p = SelectObject(dc, pen);
+            let old_b = SelectObject(dc, brush.into());
+            let old_p = SelectObject(dc, pen.into());
             let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
             SelectObject(dc, old_b);
             SelectObject(dc, old_p);
-            let _ = DeleteObject(brush);
-            let _ = DeleteObject(pen);
+            let _ = DeleteObject(brush.into());
+            let _ = DeleteObject(pen.into());
         }
     }
 
@@ -554,7 +554,7 @@ mod win_impl {
             bottom: r.bottom,
         };
         unsafe {
-            let old_f = SelectObject(dc, font);
+            let old_f = SelectObject(dc, font.into());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, color);
             let flags = if centered {
@@ -600,7 +600,7 @@ mod win_impl {
             let _ = FillRect(dc, &bottom, brush);
             let _ = FillRect(dc, &left, brush);
             let _ = FillRect(dc, &right, brush);
-            let _ = DeleteObject(brush);
+            let _ = DeleteObject(brush.into());
         }
 
         if !show_handles {
@@ -670,7 +670,7 @@ mod win_impl {
         let font = make_ui_font(scale_px(12, dpi), false);
         draw_text_in_rect(dc, &label, pill, font, rgb(248, 250, 252), true);
         unsafe {
-            let _ = DeleteObject(font);
+            let _ = DeleteObject(font.into());
         }
     }
 
@@ -712,7 +712,7 @@ mod win_impl {
         let font = make_ui_font(scale_px(12, dpi), false);
         draw_text_in_rect(dc, &hint, bar, font, rgb(226, 232, 240), true);
         unsafe {
-            let _ = DeleteObject(font);
+            let _ = DeleteObject(font.into());
         }
     }
 
@@ -761,7 +761,7 @@ mod win_impl {
                 my + 1,
                 view_w,
                 view_h,
-                s.buffers.bright_dc,
+                Some(s.buffers.bright_dc),
                 src_x,
                 src_y,
                 src_w,
@@ -773,13 +773,13 @@ mod win_impl {
             let cx = mx + 1 + (s.cursor_x - src_x) * zoom + zoom / 2;
             let cy = my + 1 + (s.cursor_y - src_y) * zoom + zoom / 2;
             let cross_pen = CreatePen(PS_SOLID, 1, rgb(56, 189, 248));
-            let old_p = SelectObject(dc, cross_pen);
+            let old_p = SelectObject(dc, cross_pen.into());
             let _ = MoveToEx(dc, mx + 1, cy, None);
             let _ = LineTo(dc, mx + 1 + view_w, cy);
             let _ = MoveToEx(dc, cx, my + 1, None);
             let _ = LineTo(dc, cx, my + 1 + view_h);
             SelectObject(dc, old_p);
-            let _ = DeleteObject(cross_pen);
+            let _ = DeleteObject(cross_pen.into());
         }
 
         // Sample RGB color under cursor
@@ -819,7 +819,7 @@ mod win_impl {
         draw_text_in_rect(dc, &line1, r1, font, rgb(248, 250, 252), true);
         draw_text_in_rect(dc, &line2, r2, font, rgb(148, 163, 184), true);
         unsafe {
-            let _ = DeleteObject(font);
+            let _ = DeleteObject(font.into());
         }
     }
 
@@ -860,7 +860,7 @@ mod win_impl {
             draw_text_in_rect(dc, btn.label, btn.rect, font, text_col, true);
         }
         unsafe {
-            let _ = DeleteObject(font);
+            let _ = DeleteObject(font.into());
         }
     }
 
@@ -877,7 +877,7 @@ mod win_impl {
             let h = s.buffers.height;
 
             // 1. Darkened background
-            let _ = BitBlt(back, 0, 0, w, h, s.buffers.dim_dc, 0, 0, SRCCOPY);
+            let _ = BitBlt(back, 0, 0, w, h, Some(s.buffers.dim_dc), 0, 0, SRCCOPY);
 
             // 2. Bright highlight cutout for active selection or hovered window
             if let Some(sel) = s.active_rect() {
@@ -890,7 +890,7 @@ mod win_impl {
                         sel.top,
                         sw,
                         sh,
-                        s.buffers.bright_dc,
+                        Some(s.buffers.bright_dc),
                         sel.left,
                         sel.top,
                         SRCCOPY,
@@ -929,14 +929,14 @@ mod win_impl {
             }
 
             // Present backbuffer to window in a single flicker-free BitBlt
-            let _ = BitBlt(hdc, 0, 0, w, h, back, 0, 0, SRCCOPY);
+            let _ = BitBlt(hdc, 0, 0, w, h, Some(back), 0, 0, SRCCOPY);
             let _ = EndPaint(hwnd, &ps);
         }
     }
 
     fn request_repaint(hwnd: HWND) {
         unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
 
@@ -1016,9 +1016,9 @@ mod win_impl {
         };
         unsafe {
             if let Ok(cur) = LoadCursorW(None, cursor_id) {
-                SetCursor(cur);
+                SetCursor(Some(cur));
             } else if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
-                SetCursor(cur);
+                SetCursor(Some(cur));
             }
         }
     }
@@ -1563,7 +1563,7 @@ mod win_impl {
             unsafe {
                 let hwnd = HWND(raw as *mut c_void);
                 let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(hwnd);
+                let _ = SetFocus(Some(hwnd));
             }
         }
     }
@@ -1613,7 +1613,7 @@ mod win_impl {
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                Some(HWND_TOPMOST),
                 bounds.x,
                 bounds.y,
                 bounds.width as i32,
@@ -1622,8 +1622,8 @@ mod win_impl {
             );
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
-            let _ = SetFocus(hwnd);
-            let _ = InvalidateRect(hwnd, None, false);
+            let _ = SetFocus(Some(hwnd));
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
 
         Ok(())

@@ -398,7 +398,7 @@ mod win_impl {
 
         unsafe {
             let screen_dc = GetDC(None);
-            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -412,19 +412,19 @@ mod win_impl {
                 ..Default::default()
             };
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let Ok(hbm) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let Ok(hbm) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
                 let _ = DeleteDC(mem_dc);
                 ReleaseDC(None, screen_dc);
                 return;
             };
             if bits.is_null() {
-                let _ = DeleteObject(hbm);
+                let _ = DeleteObject(hbm.into());
                 let _ = DeleteDC(mem_dc);
                 ReleaseDC(None, screen_dc);
                 return;
             }
 
-            let old_bm = SelectObject(mem_dc, hbm);
+            let old_bm = SelectObject(mem_dc, hbm.into());
             let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
             let hfont = CreateFontW(
                 font_height,
@@ -435,14 +435,14 @@ mod win_impl {
                 0,
                 0,
                 0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                ANTIALIASED_QUALITY.0 as u32,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
                 (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
                 PCWSTR(face.as_ptr()),
             );
-            let old_font = SelectObject(mem_dc, hfont);
+            let old_font = SelectObject(mem_dc, hfont.into());
             let _ = SetBkMode(mem_dc, TRANSPARENT);
             let _ = SetTextColor(mem_dc, COLORREF(0x00FF_FFFF)); // pure white on black mask
 
@@ -524,9 +524,9 @@ mod win_impl {
             }
 
             let _ = SelectObject(mem_dc, old_font);
-            let _ = DeleteObject(hfont);
+            let _ = DeleteObject(hfont.into());
             let _ = SelectObject(mem_dc, old_bm);
-            let _ = DeleteObject(hbm);
+            let _ = DeleteObject(hbm.into());
             let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
         }
@@ -538,7 +538,7 @@ mod win_impl {
 
         unsafe {
             let screen_dc = GetDC(None);
-            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -552,10 +552,10 @@ mod win_impl {
                 ..Default::default()
             };
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            if let Ok(hbm) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            if let Ok(hbm) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
                 if !bits.is_null() {
                     std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
-                    let old_bm = SelectObject(mem_dc, hbm);
+                    let old_bm = SelectObject(mem_dc, hbm.into());
                     let sz = SIZE {
                         cx: size as i32,
                         cy: size as i32,
@@ -570,10 +570,10 @@ mod win_impl {
                     let dst_ptr = pos.as_ref().map(|p| p as *const POINT);
                     let _ = UpdateLayeredWindow(
                         hwnd,
-                        screen_dc,
+                        Some(screen_dc),
                         dst_ptr,
                         Some(&sz),
-                        mem_dc,
+                        Some(mem_dc),
                         Some(&src_pt),
                         COLORREF(0),
                         Some(&blend),
@@ -581,7 +581,7 @@ mod win_impl {
                     );
                     let _ = SelectObject(mem_dc, old_bm);
                 }
-                let _ = DeleteObject(hbm);
+                let _ = DeleteObject(hbm.into());
             }
             let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
@@ -600,7 +600,7 @@ mod win_impl {
                 let h = HOVER_STATE.load(Ordering::Relaxed);
                 let cursor_id = if h != HOVER_NONE { IDC_HAND } else { IDC_ARROW };
                 if let Ok(cur) = LoadCursorW(None, cursor_id) {
-                    SetCursor(cur);
+                    SetCursor(Some(cur));
                     return LRESULT(1);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -736,7 +736,7 @@ mod win_impl {
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                Some(HWND_TOPMOST),
                 px,
                 py,
                 size as i32,

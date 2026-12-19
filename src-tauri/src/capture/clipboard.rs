@@ -109,7 +109,7 @@ mod imp {
                 };
                 let ptr = GlobalLock(hglobal) as *mut u8;
                 if ptr.is_null() {
-                    let _ = GlobalFree(hglobal);
+                    let _ = GlobalFree(Some(hglobal));
                     continue;
                 }
                 if !data.is_empty() {
@@ -119,8 +119,8 @@ mod imp {
                 }
                 let _ = GlobalUnlock(hglobal);
 
-                if SetClipboardData(*fmt, HANDLE(hglobal.0)).is_err() {
-                    let _ = GlobalFree(hglobal);
+                if SetClipboardData(*fmt, Some(HANDLE(hglobal.0))).is_err() {
+                    let _ = GlobalFree(Some(hglobal));
                 }
             }
         }
@@ -144,14 +144,14 @@ mod imp {
                 .map_err(|e| format!("分配剪贴板内存失败: {e}"))?;
             let ptr = GlobalLock(hglobal) as *mut u16;
             if ptr.is_null() {
-                let _ = GlobalFree(hglobal);
+                let _ = GlobalFree(Some(hglobal));
                 return Err("锁定剪贴板内存失败".into());
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
             let _ = GlobalUnlock(hglobal);
 
-            if SetClipboardData(CF_UNICODETEXT, HANDLE(hglobal.0)).is_err() {
-                let _ = GlobalFree(hglobal);
+            if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hglobal.0))).is_err() {
+                let _ = GlobalFree(Some(hglobal));
                 return Err("写入剪贴板数据失败".into());
             }
         }
