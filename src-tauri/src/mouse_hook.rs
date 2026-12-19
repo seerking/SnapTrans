@@ -1,6 +1,6 @@
 /// Global low-level mouse hook (Windows `WH_MOUSE_LL`) for selection-to-translate.
 ///
-/// Supports `Badge` (non-activating floating icon near cursor), `Auto`, and `ShortcutOnly` modes.
+/// Supports `Toolbar` (mini toolbar, default), `Badge`, `Radial`, `Auto`, and `ShortcutOnly` modes.
 /// - Dynamically installs/uninstalls `WH_MOUSE_LL` when switching between active and `ShortcutOnly` modes.
 /// - Uses an atomic `TRIGGER_VISIBLE` fast-path so `WM_LBUTTONDOWN` performs zero IPC/UI calls
 ///   when the floating badge is hidden.
@@ -141,6 +141,9 @@ mod win_hook {
                             if !commands::is_point_inside_radial(&app_for_task, x, y) {
                                 commands::hide_radial_menu(&app_for_task);
                             }
+                            if !commands::is_point_inside_toolbar(&app_for_task, x, y) {
+                                commands::hide_toolbar(&app_for_task);
+                            }
                         }
                         MouseAction::SelectUp(mut x, mut y, mut was_ibeam) => {
                             // Perf mark: selection mouse-up (dequeued)
@@ -157,6 +160,10 @@ mod win_hook {
                                         if !commands::is_point_inside_radial(&app_for_task, dx, dy)
                                         {
                                             commands::hide_radial_menu(&app_for_task);
+                                        }
+                                        if !commands::is_point_inside_toolbar(&app_for_task, dx, dy)
+                                        {
+                                            commands::hide_toolbar(&app_for_task);
                                         }
                                     }
                                     MouseAction::SelectUp(nx, ny, n_ibeam) => {
@@ -216,6 +223,9 @@ mod win_hook {
                             }
 
                             match mode {
+                                SelectionMode::Toolbar => {
+                                    commands::show_toolbar_at(&app_for_task, x, y, Some(selection_at));
+                                }
                                 SelectionMode::Badge => {
                                     commands::show_trigger_badge_at(&app_for_task, x, y, Some(selection_at));
                                 }

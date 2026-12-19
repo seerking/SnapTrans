@@ -263,7 +263,7 @@ export function SettingsPanel() {
 
   const currentSelectionMode: SelectionMode = !config.mouseSelectionTranslate
     ? "shortcut_only"
-    : config.selectionMode ?? "badge";
+    : config.selectionMode ?? "toolbar";
 
   return (
     <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-2xl dark:border-slate-700/80 dark:bg-slate-900">
@@ -542,7 +542,7 @@ export function SettingsPanel() {
               </div>
             </div>
 
-            {/* 4-mode selection trigger */}
+            {/* Selection trigger modes */}
             <div className="space-y-1.5 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
               <span className="font-medium text-slate-700 dark:text-slate-200">
                 鼠标划词触发方式（自动排除终端与资源管理器）
@@ -551,14 +551,19 @@ export function SettingsPanel() {
                 {(
                   [
                     {
-                      id: "radial",
-                      label: "圆形快捷盘 (6 动作)",
-                      desc: "划词弹圆盘：翻译 / 复制 / 解释 / 润色 / 总结 / 朗读",
+                      id: "toolbar",
+                      label: "迷你工具条（推荐）",
+                      desc: "划词贴选区弹出：翻译 / 复制 + 下方开启的可选动作",
                     },
                     {
                       id: "badge",
-                      label: "小图标浮标 (推荐防误触)",
+                      label: "小图标浮标 (防误触)",
                       desc: "左键快速翻译，右键展开圆形快捷盘",
+                    },
+                    {
+                      id: "radial",
+                      label: "圆形快捷盘",
+                      desc: "划词弹圆盘：翻译 / 复制 + 下方开启的可选动作",
                     },
                     {
                       id: "auto",
@@ -592,6 +597,46 @@ export function SettingsPanel() {
                     <div className="text-[11px] font-medium">{item.label}</div>
                     <div className="mt-0.5 text-[10px] opacity-75">{item.desc}</div>
                   </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Optional quick-action toggles (translate + copy always on) */}
+            <div className="space-y-1.5 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
+              <span className="font-medium text-slate-700 dark:text-slate-200">
+                可选动作（翻译 / 复制始终保留）
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    { key: "showExplain", label: "解释", desc: "工具条/圆盘 + 译后「解释术语」" },
+                    { key: "showPolish", label: "润色", desc: "工具条/圆盘 + 译后「更口语/更正式」" },
+                    { key: "showSummarize", label: "总结", desc: "工具条/圆盘 + 译后「精简要点」" },
+                    { key: "showSpeak", label: "朗读", desc: "工具条/圆盘 + 原文/译文朗读按钮" },
+                  ] as const
+                ).map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={config[item.key] !== false}
+                      onChange={(e) =>
+                        void safeUpdateConfig({ [item.key]: e.target.checked })
+                      }
+                      className="mt-0.5 rounded accent-sky-500"
+                      aria-label={`显示${item.label}`}
+                    />
+                    <span>
+                      <span className="block text-[11px] font-medium">
+                        {item.label}
+                      </span>
+                      <span className="mt-0.5 block text-[10px] opacity-75">
+                        {item.desc}
+                      </span>
+                    </span>
+                  </label>
                 ))}
               </div>
             </div>

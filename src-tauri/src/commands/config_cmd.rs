@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, State};
 
-use super::floating::destroy_trigger_window;
+use super::floating::{destroy_radial_window, destroy_toolbar_window, destroy_trigger_window};
 use super::window::apply_window_theme;
 use super::AppState;
 use crate::config::{self, AppConfig, SelectionMode};
@@ -70,8 +70,11 @@ pub fn save_config(
 
     let hook_enabled =
         config.mouse_selection_translate && config.selection_mode != SelectionMode::ShortcutOnly;
-    let badge_enabled =
-        config.mouse_selection_translate && config.selection_mode == SelectionMode::Badge;
+    let active_mode = if config.mouse_selection_translate {
+        Some(config.selection_mode.clone())
+    } else {
+        None
+    };
     let next_clip_watch = config.clipboard_watch;
 
     let next_theme = config.theme_mode.clone();
@@ -87,8 +90,16 @@ pub fn save_config(
     apply_window_theme(&app, &next_theme);
     mouse_hook::set_mouse_hook_enabled(app.clone(), hook_enabled);
     tray::sync_selection_menu_label(&app, hook_enabled);
-    if !badge_enabled {
+    // Destroy every floating window that is not the active mode so a stale
+    // badge/radial/toolbar never lingers after a mode switch.
+    if active_mode != Some(SelectionMode::Badge) {
         destroy_trigger_window(&app);
+    }
+    if active_mode != Some(SelectionMode::Radial) {
+        destroy_radial_window(&app);
+    }
+    if active_mode != Some(SelectionMode::Toolbar) {
+        destroy_toolbar_window(&app);
     }
     if !prev_clip_watch && next_clip_watch {
         state.clipboard_watch_notify.notify_one();

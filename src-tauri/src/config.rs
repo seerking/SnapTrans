@@ -29,7 +29,9 @@ pub enum ProviderKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SelectionMode {
-    /// Show a lightweight non-activating icon near cursor; click to translate (default)
+    /// Show a non-activating mini toolbar (translate / copy + enabled actions) near the selection (default)
+    Toolbar,
+    /// Show a lightweight non-activating icon near cursor; click to translate
     Badge,
     /// Show a non-activating 6-sector circular quick-action wheel around cursor
     Radial,
@@ -41,7 +43,7 @@ pub enum SelectionMode {
 
 impl Default for SelectionMode {
     fn default() -> Self {
-        Self::Badge
+        Self::Toolbar
     }
 }
 
@@ -54,6 +56,19 @@ pub enum QuickAction {
     Polish,
     Summarize,
     Speak,
+}
+
+impl QuickAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Translate => "翻译",
+            Self::Copy => "复制",
+            Self::Explain => "解释",
+            Self::Polish => "润色",
+            Self::Summarize => "总结",
+            Self::Speak => "朗读",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -139,6 +154,16 @@ pub struct AppConfig {
     pub mouse_selection_translate: bool,
     #[serde(default)]
     pub selection_mode: SelectionMode,
+    /// Optional quick actions; translate + copy are always shown.
+    /// Missing in older configs -> default true (unchanged behaviour).
+    #[serde(default = "default_true")]
+    pub show_explain: bool,
+    #[serde(default = "default_true")]
+    pub show_polish: bool,
+    #[serde(default = "default_true")]
+    pub show_summarize: bool,
+    #[serde(default = "default_true")]
+    pub show_speak: bool,
     #[serde(default)]
     pub screenshot_mode: ScreenshotMode,
     #[serde(default)]
@@ -162,6 +187,27 @@ pub struct AppConfig {
     pub providers: Vec<ProviderConfig>,
 }
 
+impl AppConfig {
+    /// Quick actions shown on the mini toolbar / radial wheel, in display
+    /// order. Translate + copy are always present (2..=6 entries).
+    pub fn enabled_quick_actions(&self) -> Vec<QuickAction> {
+        let mut actions = vec![QuickAction::Translate, QuickAction::Copy];
+        if self.show_explain {
+            actions.push(QuickAction::Explain);
+        }
+        if self.show_polish {
+            actions.push(QuickAction::Polish);
+        }
+        if self.show_summarize {
+            actions.push(QuickAction::Summarize);
+        }
+        if self.show_speak {
+            actions.push(QuickAction::Speak);
+        }
+        actions
+    }
+}
+
 pub fn default_hunyuan_provider() -> ProviderConfig {
     ProviderConfig {
         id: "hunyuan-local".into(),
@@ -183,7 +229,11 @@ impl Default for AppConfig {
             source_lang: "auto".into(),
             target_lang: "zh-CN".into(),
             mouse_selection_translate: true,
-            selection_mode: SelectionMode::Badge,
+            selection_mode: SelectionMode::Toolbar,
+            show_explain: true,
+            show_polish: true,
+            show_summarize: true,
+            show_speak: true,
             screenshot_mode: ScreenshotMode::Adjustable,
             ocr_engine: OcrEngineKind::RapidOcr,
             ocr_remote_url: default_ocr_remote_url(),
@@ -274,12 +324,16 @@ pub fn diagnostics_summary(cfg: &AppConfig) -> String {
         cfg.selection_mode, cfg.screenshot_mode, cfg.theme_mode
     ));
     out.push_str(&format!(
-        "mouse_selection_translate: {}  clipboard_watch: {}  auto_hide_on_blur: {}  launch_at_startup: {}  auto_unwrap_lines: {}\n",
+        "mouse_selection_translate: {}  clipboard_watch: {}  auto_hide_on_blur: {}  launch_at_startup: {}  auto_unwrap_lines: {}  show_explain: {}  show_polish: {}  show_summarize: {}  show_speak: {}\n",
         cfg.mouse_selection_translate,
         cfg.clipboard_watch,
         cfg.auto_hide_on_blur,
         cfg.launch_at_startup,
-        cfg.auto_unwrap_lines
+        cfg.auto_unwrap_lines,
+        cfg.show_explain,
+        cfg.show_polish,
+        cfg.show_summarize,
+        cfg.show_speak
     ));
     out.push_str(&format!(
         "shortcuts: screenshot={} selection={} toggle_window={}\n",
@@ -564,6 +618,52 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str(json).unwrap();
         assert!(cfg.mouse_selection_translate);
         assert_eq!(cfg.ocr_remote_url, default_ocr_remote_url());
+        assert_eq!(cfg.selection_mode, SelectionMode::Toolbar);
+        assert!(cfg.show_explain && cfg.show_polish && cfg.show_summarize && cfg.show_speak);
+    }
+
+    #[test]
+    fn stored_selection_mode_is_not_overridden_by_new_default() {
+        // Existing installs keep their chosen mode; only fresh installs
+        // (or configs missing the field) get the Toolbar default.
+        let json = r#"{
+            "activeProviderId": "openai-default",
+            "sourceLang": "auto",
+            "targetLang": "en",
+            "selectionMode": "badge",
+            "showSpeak": false,
+            "clipboardWatch": false,
+            "autoHideOnBlur": true,
+            "launchAtStartup": false,
+            "shortcuts": {"screenshot": "Alt+Q", "selection": "Alt+D", "toggleWindow": "Alt+Space"},
+            "providers": []
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.selection_mode, SelectionMode::Badge);
+        assert!(!cfg.show_speak);
+        assert!(cfg.show_explain);
+    }
+
+    #[test]
+    fn enabled_quick_actions_always_keeps_translate_and_copy() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.enabled_quick_actions().len(), 6);
+        cfg.show_explain = false;
+        cfg.show_polish = false;
+        cfg.show_summarize = false;
+        cfg.show_speak = false;
+        assert_eq!(
+            cfg.enabled_quick_actions(),
+            vec![QuickAction::Translate, QuickAction::Copy]
+        );
+        cfg.show_summarize = true;
+        assert_eq!(
+            cfg.enabled_quick_actions(),
+            vec![
+                QuickAction::Translate,
+                QuickAction::Copy,
+                QuickAction::Summarize
+            ]
+        );
     }
 }

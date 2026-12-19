@@ -185,24 +185,75 @@ export function TranslatorCard() {
         }
       }
     };
+    const copyTranslated = () => {
+      const translated = useAppStore.getState().translatedText;
+      if (!translated) return false;
+      void writeClipboardText(translated)
+        .then(() => {
+          setCopiedTarget(true);
+          if (copiedTargetTimerRef.current) {
+            window.clearTimeout(copiedTargetTimerRef.current);
+          }
+          copiedTargetTimerRef.current = window.setTimeout(
+            () => setCopiedTarget(false),
+            1500
+          );
+        })
+        .catch(() => {});
+      return true;
+    };
     const onKeyDownGlobal = (e: KeyboardEvent) => {
+      // Ctrl+Shift+C: always copy the translation.
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "KeyC") {
-        const translated = useAppStore.getState().translatedText;
-        if (translated) {
-          e.preventDefault();
-          void writeClipboardText(translated)
-            .then(() => {
-              setCopiedTarget(true);
-              if (copiedTargetTimerRef.current) {
-                window.clearTimeout(copiedTargetTimerRef.current);
-              }
-              copiedTargetTimerRef.current = window.setTimeout(
-                () => setCopiedTarget(false),
-                1500
-              );
-            })
-            .catch(() => {});
+        if (copyTranslated()) e.preventDefault();
+        return;
+      }
+      // Ctrl+C with no text selection: copy the translation instead of
+      // doing nothing. A real selection (page or input/textarea) is left
+      // to the browser's native copy.
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.code === "KeyC"
+      ) {
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed && selection.toString()) {
+          return;
         }
+        const active = document.activeElement;
+        if (
+          (active instanceof HTMLInputElement ||
+            active instanceof HTMLTextAreaElement) &&
+          active.selectionStart !== null &&
+          active.selectionEnd !== null &&
+          active.selectionStart !== active.selectionEnd
+        ) {
+          return;
+        }
+        if (copyTranslated()) e.preventDefault();
+        return;
+      }
+      // Enter (focus outside inputs/buttons): copy the translation.
+      if (
+        e.key === "Enter" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.isComposing
+      ) {
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLInputElement ||
+          active instanceof HTMLTextAreaElement ||
+          active instanceof HTMLSelectElement ||
+          active instanceof HTMLButtonElement ||
+          (active instanceof HTMLElement && active.isContentEditable)
+        ) {
+          return;
+        }
+        if (copyTranslated()) e.preventDefault();
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -254,6 +305,20 @@ export function TranslatorCard() {
     !activeProvider?.apiKey.trim() &&
     !activeProvider?.hasApiKey &&
     !isLocalProviderUrl(activeProvider?.baseUrl ?? "");
+
+  const showSpeak = config.showSpeak !== false;
+
+  useEffect(() => {
+    if (!showSpeak) stopSpeech();
+    // stopSpeech is stable enough for this toggle; re-run only on toggle.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showSpeak]);
+
+  const visibleRefinePresets = REFINE_PRESETS.filter((preset) => {
+    if (preset.feature === "polish") return config.showPolish !== false;
+    if (preset.feature === "summarize") return config.showSummarize !== false;
+    return config.showExplain !== false;
+  });
 
   const handleSpeak = (
     side: "source" | "target",
@@ -692,6 +757,7 @@ export function TranslatorCard() {
               )}
               {!isExtractingImage && sourceText && (
                 <>
+                  {showSpeak && (
                   <button
                     type="button"
                     onClick={() =>
@@ -713,6 +779,7 @@ export function TranslatorCard() {
                     )}
                     朗读
                   </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleMergeLines}
@@ -836,6 +903,7 @@ export function TranslatorCard() {
                   重新翻译
                 </button>
               )}
+              {showSpeak && (
               <button
                 type="button"
                 disabled={!translatedText}
@@ -860,6 +928,7 @@ export function TranslatorCard() {
                   <Volume2 className="h-3.5 w-3.5" />
                 )}
               </button>
+              )}
 
               <button
                 type="button"
@@ -878,10 +947,10 @@ export function TranslatorCard() {
                 type="button"
                 disabled={!translatedText}
                 onClick={() => void handleCopyTarget()}
-                title="复制译文 (Ctrl+Shift+C)"
+                title="复制译文 (Enter / Ctrl+C / Ctrl+Shift+C)"
                 className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-500 transition hover:bg-sky-100/70 hover:text-sky-700 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-300"
               
-                aria-label="复制译文 (Ctrl+Shift+C)"
+                aria-label="复制译文 (Enter / Ctrl+C / Ctrl+Shift+C)"
               >
                 {copiedTarget ? (
                   <>
@@ -998,8 +1067,9 @@ export function TranslatorCard() {
             !errorMessage &&
             activeProvider?.kind !== "deepl" && (
               <div className="mt-2 shrink-0 space-y-1.5 border-t border-sky-200/60 pt-2 dark:border-sky-900/50">
+                {visibleRefinePresets.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1">
-                  {REFINE_PRESETS.map((preset) => (
+                  {visibleRefinePresets.map((preset) => (
                     <button
                       key={preset.label}
                       type="button"
@@ -1012,6 +1082,7 @@ export function TranslatorCard() {
                     </button>
                   ))}
                 </div>
+                )}
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
