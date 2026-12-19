@@ -112,8 +112,8 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
       hasUpdate: false,
-      currentVersion: "0.8.1",
-      latestVersion: "0.8.1",
+      currentVersion: "0.8.2",
+      latestVersion: "0.8.2",
       releaseNotes: "当前为浏览器预览模式",
       releaseUrl: "https://github.com/seerking/SnapTrans/releases",
     };
