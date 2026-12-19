@@ -29,7 +29,7 @@ png = "0.18"
 sha2 = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
   "Foundation_Collections",
   "Graphics_Imaging",
   "Media_Ocr",
