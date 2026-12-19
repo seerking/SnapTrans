@@ -1,5 +1,10 @@
 export type ProviderKind = "openai_compatible" | "deepl" | "local_hunyuan";
-export type SelectionMode = "badge" | "radial" | "auto" | "shortcut_only";
+export type SelectionMode =
+  | "toolbar"
+  | "badge"
+  | "radial"
+  | "auto"
+  | "shortcut_only";
 export type ScreenshotMode = "adjustable" | "instant";
 export type OcrEngineKind = "rapid_ocr" | "windows_ocr" | "remote_ocr";
 export type ThemeMode = "system" | "light" | "dark";
@@ -41,6 +46,11 @@ export interface AppConfig {
   targetLang: string;
   mouseSelectionTranslate: boolean;
   selectionMode: SelectionMode;
+  /** Optional quick actions; translate + copy always shown. Absent = true. */
+  showExplain?: boolean;
+  showPolish?: boolean;
+  showSummarize?: boolean;
+  showSpeak?: boolean;
   screenshotMode: ScreenshotMode;
   ocrEngine: OcrEngineKind;
   ocrRemoteUrl?: string;
@@ -159,7 +169,11 @@ export const DEFAULT_CONFIG: AppConfig = {
   sourceLang: "auto",
   targetLang: "zh-CN",
   mouseSelectionTranslate: true,
-  selectionMode: "badge",
+  selectionMode: "toolbar",
+  showExplain: true,
+  showPolish: true,
+  showSummarize: true,
+  showSpeak: true,
   screenshotMode: "adjustable",
   ocrEngine: "rapid_ocr",
   ocrRemoteUrl: "https://ocr.0910.men",

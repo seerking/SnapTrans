@@ -1,8 +1,12 @@
 export const REFINE_PRESETS = [
-  { label: "更口语", prompt: "改得更自然口语化，保留原意" },
-  { label: "更正式", prompt: "改得更正式、专业且书面化" },
-  { label: "精简要点", prompt: "提炼核心要点，表达更简洁" },
-  { label: "解释术语", prompt: "保留译文，并用简短要点解释其中的专业术语或难词" },
+  { label: "更口语", prompt: "改得更自然口语化，保留原意", feature: "polish" },
+  { label: "更正式", prompt: "改得更正式、专业且书面化", feature: "polish" },
+  { label: "精简要点", prompt: "提炼核心要点，表达更简洁", feature: "summarize" },
+  {
+    label: "解释术语",
+    prompt: "保留译文，并用简短要点解释其中的专业术语或难词",
+    feature: "explain",
+  },
 ] as const;
 const MAX_UPLOAD_OCR_DIM = 2400;
 

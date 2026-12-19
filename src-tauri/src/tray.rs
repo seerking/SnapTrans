@@ -6,8 +6,8 @@ use tauri::{
 };
 
 use crate::commands::{
-    destroy_trigger_window, open_screenshot_overlay, show_main_window, toggle_main_window,
-    AppState,
+    destroy_radial_window, destroy_toolbar_window, destroy_trigger_window,
+    open_screenshot_overlay, show_main_window, toggle_main_window, AppState,
 };
 use crate::config::{self, SelectionMode};
 use crate::mouse_hook;
@@ -96,7 +96,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         if guard.mouse_selection_translate
                             && guard.selection_mode == SelectionMode::ShortcutOnly
                         {
-                            guard.selection_mode = SelectionMode::Badge;
+                            guard.selection_mode = SelectionMode::Toolbar;
                         }
                         guard.clone()
                     };
@@ -108,8 +108,19 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     let hook_on = next_cfg.mouse_selection_translate
                         && next_cfg.selection_mode != SelectionMode::ShortcutOnly;
                     mouse_hook::set_mouse_hook_enabled(app.clone(), hook_on);
-                    if !(hook_on && next_cfg.selection_mode == SelectionMode::Badge) {
+                    let active_mode = if hook_on {
+                        Some(next_cfg.selection_mode.clone())
+                    } else {
+                        None
+                    };
+                    if active_mode != Some(SelectionMode::Badge) {
                         destroy_trigger_window(app);
+                    }
+                    if active_mode != Some(SelectionMode::Radial) {
+                        destroy_radial_window(app);
+                    }
+                    if active_mode != Some(SelectionMode::Toolbar) {
+                        destroy_toolbar_window(app);
                     }
                     let _ = toggle_sel_for_cb.set_text(selection_menu_label(hook_on));
                     let _ = app.emit_to(

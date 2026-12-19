@@ -189,8 +189,8 @@ export function Onboarding({ onClose }: { onClose: () => void }) {
             <p className="flex items-start gap-1.5 pt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
               <MousePointerClick className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               {choice === "shortcut_only"
-                ? "已选仅快捷键：鼠标划词不会弹窗，用上面的快捷键触发即可；随时可在设置里改回浮标模式。"
-                : "在任意应用里划选文字，松手后点浮标即可翻译；右键浮标可展开解释、润色、总结等动作。"}
+                ? "已选仅快捷键：鼠标划词不会弹窗，用上面的快捷键触发即可；随时可在设置里改回迷你工具条模式。"
+                : "在任意应用里划选文字，松手后迷你工具条贴选区弹出，点「翻译」或「复制」即可；解释、润色、总结、朗读可在设置里开关。"}
             </p>
           </div>
         )}

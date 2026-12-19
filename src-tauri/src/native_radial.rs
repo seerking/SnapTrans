@@ -1,4 +1,5 @@
-//! Pure native Win32 Layered Window 6-sector circular quick-action panel (`220x220` logical px).
+//! Pure native Win32 Layered Window circular quick-action panel (2-6 sectors,
+//! built from the enabled quick actions in config) (`220x220` logical px).
 //!
 //! Zero WebView2 overhead, < 1 ms popup latency, per-pixel alpha anti-aliasing, natural
 //! click-through outside the circle, zero focus stealing (`WS_EX_NOACTIVATE`), and automatic
@@ -9,7 +10,7 @@ mod win_impl {
     use std::f32::consts::PI;
     use std::mem::size_of;
     use std::sync::atomic::{AtomicBool, AtomicI8, AtomicIsize, AtomicU32, Ordering};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use tauri::{AppHandle, Manager};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -41,17 +42,34 @@ mod win_impl {
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const LOGICAL_SIZE: f32 = 220.0;
 
-    /// 6 sectors clockwise starting from 12 o'clock (-90 deg).
-    const SECTORS: [(QuickAction, &str); 6] = [
-        (QuickAction::Translate, "翻译"),
-        (QuickAction::Copy, "复制"),
-        (QuickAction::Explain, "解释"),
-        (QuickAction::Polish, "润色"),
-        (QuickAction::Summarize, "总结"),
-        (QuickAction::Speak, "朗读"),
-    ];
+    /// Sectors currently shown, clockwise from 12 o'clock (-90 deg).
+    /// Rebuilt from config on every show: translate + copy always, plus the
+    /// optional actions the user left enabled (2..=6 sectors, equal angles).
+    static CURRENT_SECTORS: Mutex<Vec<QuickAction>> = Mutex::new(Vec::new());
 
-    /// Hover states: -1 = none, -2 = center hub (close), 0..5 = sector index.
+    fn current_sectors() -> Vec<QuickAction> {
+        let sectors = CURRENT_SECTORS
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if sectors.len() >= 2 {
+            sectors
+        } else {
+            vec![QuickAction::Translate, QuickAction::Copy]
+        }
+    }
+
+    fn refresh_sectors(app: &AppHandle) {
+        let actions = app
+            .try_state::<AppState>()
+            .and_then(|st| st.config.lock().ok().map(|c| c.enabled_quick_actions()))
+            .unwrap_or_else(|| vec![QuickAction::Translate, QuickAction::Copy]);
+        if let Ok(mut guard) = CURRENT_SECTORS.lock() {
+            *guard = actions;
+        }
+    }
+
+    /// Hover states: -1 = none, -2 = center hub (close), 0..n-1 = sector index.
     const HOVER_NONE: i8 = -1;
     const HOVER_CENTER: i8 = -2;
 
@@ -117,7 +135,7 @@ mod win_impl {
         }
     }
 
-    fn hit_test(px: i32, py: i32, size: u32) -> i8 {
+    fn hit_test(px: i32, py: i32, size: u32, sector_count: usize) -> i8 {
         let half = (size as f32) * 0.5;
         let dx = (px as f32 + 0.5) - half;
         let dy = (py as f32 + 0.5) - half;
@@ -129,11 +147,13 @@ mod win_impl {
         if dist <= r_hub {
             return HOVER_CENTER;
         }
-        if dist >= r_inner && dist <= r_out {
-            // Sector 0 centered at -PI/2 (12 o'clock), each sector spans PI/3 (60 deg)
+        if dist >= r_inner && dist <= r_out && sector_count >= 2 {
+            // Sector 0 centered at -PI/2 (12 o'clock); sectors split the
+            // circle evenly (span = 2*PI / sector_count).
+            let span = 2.0 * PI / sector_count as f32;
             let angle = dy.atan2(dx);
-            let shifted = (angle + PI * 0.5 + PI / 6.0).rem_euclid(2.0 * PI);
-            let idx = ((shifted / (PI / 3.0)).floor() as usize).min(5);
+            let shifted = (angle + PI * 0.5 + span * 0.5).rem_euclid(2.0 * PI);
+            let idx = ((shifted / span).floor() as usize).min(sector_count - 1);
             return idx as i8;
         }
         HOVER_NONE
@@ -161,7 +181,13 @@ mod win_impl {
         (out_r, out_g, out_b, out_a)
     }
 
-    fn render_radial_premul_bgra(app: &AppHandle, size: u32, hover: i8, dark: bool) -> Vec<u8> {
+    fn render_radial_premul_bgra(
+        app: &AppHandle,
+        size: u32,
+        hover: i8,
+        dark: bool,
+        sectors: &[QuickAction],
+    ) -> Vec<u8> {
         let s = size as usize;
         let mut pixels = vec![0u8; s * s * 4];
         let half = (size as f32) * 0.5;
@@ -195,7 +221,10 @@ mod win_impl {
             (255.0f32, 255.0f32, 255.0f32, 0.98f32)
         };
 
-        // 1. Render anti-aliased shadow, 6 ring sectors, dividers, borders, and center hub
+        let sector_count = sectors.len().max(2);
+        let span = 2.0 * PI / sector_count as f32;
+
+        // 1. Render anti-aliased shadow, ring sectors, dividers, borders, and center hub
         for y in 0..s {
             for x in 0..s {
                 let dx = (x as f32 + 0.5) - half;
@@ -223,13 +252,13 @@ mod win_impl {
                 let band_cov = outer_cov * inner_cov;
                 if band_cov > 0.0 {
                     let angle = dy.atan2(dx);
-                    let shifted = (angle + PI * 0.5 + PI / 6.0).rem_euclid(2.0 * PI);
-                    let sector_f = shifted / (PI / 3.0);
-                    let sector_idx = (sector_f.floor() as usize).min(5) as i8;
+                    let shifted = (angle + PI * 0.5 + span * 0.5).rem_euclid(2.0 * PI);
+                    let sector_f = shifted / span;
+                    let sector_idx = (sector_f.floor() as usize).min(sector_count - 1) as i8;
 
                     // Distance in pixels to the nearest radial divider line
-                    let local_angle = (sector_f - sector_f.floor()) * (PI / 3.0);
-                    let edge_angle = local_angle.min(PI / 3.0 - local_angle);
+                    let local_angle = (sector_f - sector_f.floor()) * span;
+                    let edge_angle = local_angle.min(span - local_angle);
                     let edge_px = edge_angle * dist;
                     let divider_cov = ((edge_px - divider_half) + 0.5).clamp(0.0, 1.0);
 
@@ -379,7 +408,7 @@ mod win_impl {
         }
 
         // 3. Render crisp anti-aliased Chinese labels using an offscreen GDI coverage mask
-        composite_sector_labels(&mut pixels, size, hover, dark, scale);
+        composite_sector_labels(&mut pixels, size, hover, dark, scale, sectors);
 
         pixels
     }
@@ -390,6 +419,7 @@ mod win_impl {
         hover: i8,
         dark: bool,
         scale: f32,
+        sectors: &[QuickAction],
     ) {
         let s = size as usize;
         let half = (size as f32) * 0.5;
@@ -448,11 +478,13 @@ mod win_impl {
 
             let mask_slice = std::slice::from_raw_parts_mut(bits as *mut u8, s * s * 4);
 
-            for (i, (_, label)) in SECTORS.iter().enumerate() {
+            let span = 2.0 * PI / sectors.len().max(2) as f32;
+            for (i, action) in sectors.iter().enumerate() {
+                let label = action.label();
                 // Zero mask buffer before each label so we can tint each sector independently
                 mask_slice.fill(0);
 
-                let angle = -PI * 0.5 + (i as f32) * (PI / 3.0);
+                let angle = -PI * 0.5 + (i as f32) * span;
                 let cx = (half + label_r * angle.cos()).round() as i32;
                 let cy = (half + label_r * angle.sin()).round() as i32;
                 let box_w = (48.0 * scale).round() as i32;
@@ -534,7 +566,8 @@ mod win_impl {
 
     fn update_layered_surface(hwnd: HWND, app: &AppHandle, size: u32, hover: i8, pos: Option<POINT>) {
         let dark = is_dark_theme(app);
-        let pixels = render_radial_premul_bgra(app, size, hover, dark);
+        let sectors = current_sectors();
+        let pixels = render_radial_premul_bgra(app, size, hover, dark, &sectors);
 
         unsafe {
             let screen_dc = GetDC(None);
@@ -621,7 +654,7 @@ mod win_impl {
                 let lx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let size = CURRENT_SIZE.load(Ordering::Relaxed);
-                let next_hover = hit_test(lx, ly, size);
+                let next_hover = hit_test(lx, ly, size, current_sectors().len());
                 let prev_hover = HOVER_STATE.swap(next_hover, Ordering::SeqCst);
                 if prev_hover != next_hover {
                     if let Some(app) = APP_HANDLE.get() {
@@ -647,11 +680,12 @@ mod win_impl {
                 let lx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let size = CURRENT_SIZE.load(Ordering::Relaxed);
-                let hit = hit_test(lx, ly, size);
+                let sectors = current_sectors();
+                let hit = hit_test(lx, ly, size, sectors.len());
                 if let Some(app) = APP_HANDLE.get() {
                     commands::hide_radial_menu(app);
-                    if (0..6).contains(&hit) {
-                        let action = SECTORS[hit as usize].0;
+                    if hit >= 0 && (hit as usize) < sectors.len() {
+                        let action = sectors[hit as usize];
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let _ = commands::trigger_radial_action_inner(app_clone, action).await;
@@ -718,6 +752,7 @@ mod win_impl {
         y: i32,
     ) -> Option<(i32, i32, i32, i32)> {
         let hwnd = ensure_window(app)?;
+        refresh_sectors(app);
         let dpi = monitor_dpi_for_point(x, y);
         let size = ((LOGICAL_SIZE * (dpi as f32) / 96.0).round() as u32).clamp(180, 440);
         CURRENT_SIZE.store(size, Ordering::SeqCst);

@@ -21,7 +21,8 @@ pub fn is_point_inside_trigger(app: &AppHandle, x: i32, y: i32) -> bool {
 
 fn sync_floating_hook_flag(state: &AppState) {
     let any = state.trigger_visible.load(Ordering::Relaxed)
-        || state.radial_visible.load(Ordering::Relaxed);
+        || state.radial_visible.load(Ordering::Relaxed)
+        || state.toolbar_visible.load(Ordering::Relaxed);
     mouse_hook::set_trigger_visible_flag(any);
 }
 
@@ -84,6 +85,7 @@ pub fn set_trigger_hover_paused(app: AppHandle, paused: bool) {
 /// Shows the 36x36 native Win32 floating icon near `(x, y)` without stealing focus or spawning WebView2.
 pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32, selection_at: Option<Instant>) {
     hide_radial_menu(app);
+    hide_toolbar(app);
     let state = app.state::<AppState>();
     if let Ok(mut guard) = state.badge_anchor.lock() {
         *guard = Some((x, y));
@@ -185,9 +187,13 @@ pub fn set_radial_hover_paused_inner(app: &AppHandle, paused: bool) {
 
 pub fn show_radial_menu_at(app: &AppHandle, x: i32, y: i32, selection_at: Option<Instant>) {
     hide_trigger_badge(app);
+    hide_toolbar(app);
     let state = app.state::<AppState>();
     if let Ok(mut guard) = state.radial_anchor.lock() {
         *guard = Some((x, y));
+    }
+    if let Ok(mut guard) = state.toolbar_anchor.lock() {
+        *guard = None;
     }
     state.radial_hover_paused.store(false, Ordering::SeqCst);
     let gen = state.radial_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -226,4 +232,111 @@ pub fn expand_radial_from_badge(app: &AppHandle) {
     if let Some((x, y)) = anchor {
         show_radial_menu_at(app, x, y, None);
     }
+}
+
+pub fn is_point_inside_toolbar(app: &AppHandle, x: i32, y: i32) -> bool {
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    if !state.toolbar_visible.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(rect) = state.toolbar_rect.lock() else {
+        return false;
+    };
+    let (left, top, right, bottom) = *rect;
+    x >= left && x <= right && y >= top && y <= bottom
+}
+
+pub fn hide_toolbar(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    state.toolbar_hover_paused.store(false, Ordering::SeqCst);
+    if !state.toolbar_visible.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    sync_floating_hook_flag(&state);
+    let _ = app.run_on_main_thread(|| {
+        crate::native_toolbar::hide_on_main_thread();
+    });
+}
+
+/// Destroys the native Win32 mini toolbar window when leaving Toolbar mode or exiting.
+pub fn destroy_toolbar_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.toolbar_visible.store(false, Ordering::SeqCst);
+        state.toolbar_hover_paused.store(false, Ordering::SeqCst);
+        sync_floating_hook_flag(&state);
+    }
+    let _ = app.run_on_main_thread(|| {
+        crate::native_toolbar::destroy_on_main_thread();
+    });
+}
+
+fn schedule_toolbar_auto_hide(app: AppHandle, gen: u64, delay_ms: u64) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if let Some(st) = app.try_state::<AppState>() {
+            if st.toolbar_generation.load(Ordering::SeqCst) == gen
+                && !st.toolbar_hover_paused.load(Ordering::SeqCst)
+            {
+                hide_toolbar(&app);
+            }
+        }
+    });
+}
+
+pub fn set_toolbar_hover_paused_inner(app: &AppHandle, paused: bool) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    state.toolbar_hover_paused.store(paused, Ordering::SeqCst);
+    if !paused && state.toolbar_visible.load(Ordering::SeqCst) {
+        let gen = state.toolbar_generation.load(Ordering::SeqCst);
+        schedule_toolbar_auto_hide(app.clone(), gen, 1100);
+    }
+}
+
+/// Shows the native Win32 mini toolbar near `(x, y)` without stealing focus.
+/// The window never takes keyboard focus (so Esc cannot reach it); it closes
+/// on outside click (mouse hook), right-click, or auto-hide instead.
+pub fn show_toolbar_at(app: &AppHandle, x: i32, y: i32, selection_at: Option<Instant>) {
+    hide_trigger_badge(app);
+    hide_radial_menu(app);
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.toolbar_anchor.lock() {
+        *guard = Some((x, y));
+    }
+    if let Ok(mut guard) = state.radial_anchor.lock() {
+        *guard = None;
+    }
+    state.toolbar_hover_paused.store(false, Ordering::SeqCst);
+    let gen = state.toolbar_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    state.toolbar_visible.store(true, Ordering::SeqCst);
+
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(st) = app_ui.try_state::<AppState>() {
+            if !st.toolbar_visible.load(Ordering::SeqCst)
+                || st.toolbar_generation.load(Ordering::SeqCst) != gen
+            {
+                return;
+            }
+        }
+        if let Some(actual_rect) = crate::native_toolbar::show_at_on_main_thread(&app_ui, x, y) {
+            if let Some(started) = selection_at {
+                crate::perf::record("selection_to_toolbar", started);
+            }
+            if let Some(st) = app_ui.try_state::<AppState>() {
+                if let Ok(mut rect) = st.toolbar_rect.lock() {
+                    *rect = actual_rect;
+                }
+                sync_floating_hook_flag(&st);
+            }
+        }
+    });
+
+    // Auto-hide after 4.5s if ignored (paused while hovered), same as radial.
+    schedule_toolbar_auto_hide(app.clone(), gen, 4500);
 }

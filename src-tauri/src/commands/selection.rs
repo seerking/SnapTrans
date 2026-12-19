@@ -3,7 +3,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
-use super::floating::{hide_radial_menu, hide_trigger_badge};
+use super::floating::{hide_radial_menu, hide_toolbar, hide_trigger_badge};
 use super::window::show_main_window_at;
 use super::{AppState, BoolResetGuard, ClipboardSuppressGuard};
 use crate::capture;
@@ -237,9 +237,15 @@ pub async fn trigger_radial_action_inner(
     action: QuickAction,
 ) -> Result<(), String> {
     hide_radial_menu(&app);
-    let anchor = app
-        .try_state::<AppState>()
-        .and_then(|s| s.radial_anchor.lock().ok().and_then(|g| *g));
+    hide_toolbar(&app);
+    // Radial and mini toolbar share this action path; anchor on whichever showed.
+    let anchor = app.try_state::<AppState>().and_then(|s| {
+        s.toolbar_anchor
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .or_else(|| s.radial_anchor.lock().ok().and_then(|g| *g))
+    });
 
     let selected = match capture_selection_silent(&app).await {
         Ok(s) if !s.trim().is_empty() => s,

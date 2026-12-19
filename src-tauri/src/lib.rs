@@ -9,6 +9,7 @@ mod logging;
 mod mouse_hook;
 mod native_overlay;
 mod native_radial;
+mod native_toolbar;
 mod native_trigger;
 mod ocr;
 mod perf;
@@ -199,6 +200,11 @@ pub fn run() {
                 radial_visible: AtomicBool::new(false),
                 radial_hover_paused: AtomicBool::new(false),
                 radial_rect: Mutex::new((0, 0, 0, 0)),
+                toolbar_anchor: Mutex::new(None),
+                toolbar_generation: AtomicU64::new(0),
+                toolbar_visible: AtomicBool::new(false),
+                toolbar_hover_paused: AtomicBool::new(false),
+                toolbar_rect: Mutex::new((0, 0, 0, 0)),
                 overlay_visible: AtomicBool::new(false),
                 overlay_opening: AtomicBool::new(false),
                 shortcuts_suspended: AtomicBool::new(false),
@@ -311,6 +317,7 @@ pub fn run() {
             shortcuts::unregister_all_shortcuts(app_handle);
             commands::destroy_trigger_window(app_handle);
             commands::destroy_radial_window(app_handle);
+            commands::destroy_toolbar_window(app_handle);
             commands::destroy_overlay_window(app_handle);
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.local_llm.stop();
