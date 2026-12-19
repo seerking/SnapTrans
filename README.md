@@ -69,20 +69,21 @@ GitHub **私有**仓库；另一台电脑填同样的 Token 和密码即可一�
 
 **首次设置（在已有配置的电脑上）：**
 
-1. 在 GitHub 新建一个**私有**仓库（Private），例如 `snaptrans-config`。
-2. 生成 fine-grained PAT：GitHub 头像 → Settings → Developer settings →
-   Personal access tokens → Fine-grained tokens → Generate new token；
-   Repository access 只选刚才那个仓库，Permissions 里只给
-   **Contents: Read and write**，其余不给。
-3. 打开 SnapTrans「设置 → 云端 API → 配置同步」，填仓库 `你的用户名/snaptrans-config`
-   和刚生成的 Token，点「保存设置」。
-4. 设置一个至少 8 位的**加密密码**（请牢记，忘记将无法恢复远端配置），
+1. 打开 SnapTrans「设置 → 云端 API → 配置同步」，点「用 GitHub 登录」，
+   在自动打开的浏览器页面输入软件显示的验证码并授权。软件会自动使用
+   （不存在则创建）你的私有仓库 `你的用户名/snaptrans-config`。
+2. 设置一个至少 8 位的**加密密码**（请牢记，忘记将无法恢复远端配置），
    点「上传到 GitHub」。
 
-**在另一台电脑上恢复：** 安装 SnapTrans 后打开同一设置区，填同样的仓库、
-Token 和加密密码，点「下载到本机」，API Key 等配置即恢复可用。
-可选开启「记住加密密码 + 启动时自动下载」，之后每次启动自动拉取最新配置
-（密码经 DPAPI 存在本机，能登录你 Windows 账户的人即可解密，请自行权衡）。
+**在另一台电脑上恢复：** 安装 SnapTrans 后打开同一设置区，同样点
+「用 GitHub 登录」授权，输入同一加密密码，点「下载到本机」，API Key 等
+配置即恢复可用。可选开启「记住加密密码 + 启动时自动下载」，之后每次
+启动自动拉取最新配置（密码经 DPAPI 存在本机，能登录你 Windows 账户的
+人即可解密，请自行权衡）。
+
+> 登录授权范围为 GitHub OAuth 的 `repo`（无法像 PAT 那样只限单个仓库），
+> Token 只经 DPAPI 加密存在本机。若更在意最小权限，可展开「高级选项」
+> 改用 fine-grained PAT：只授权同步仓库的 Contents 读写，手动填仓库与 Token。
 
 ---
 

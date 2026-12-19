@@ -51,6 +51,9 @@ pub struct SyncStatus {
     pub remember_password: bool,
     pub has_saved_password: bool,
     pub last_at: Option<i64>,
+    pub github_login: String,
+    pub github_avatar: String,
+    pub auth_method: String,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -126,7 +129,7 @@ fn sync_settings(cfg: &AppConfig) -> AppResult<SyncSettings> {
     let (owner, repo) = parse_sync_repo(&cfg.sync_repo)?;
     if cfg.sync_token.trim().is_empty() {
         return Err(AppError::auth(
-            "请先在「配置同步」中填写 GitHub Token（PAT）",
+            "请先在「配置同步」中用 GitHub 登录，或填写手动 Token（PAT）",
         ));
     }
     Ok(SyncSettings {
@@ -150,7 +153,7 @@ fn github_request(method: reqwest::Method, url: &str, token: &str) -> reqwest::R
 /// doesn't say, and must not become a leak channel).
 fn github_status_error(status: reqwest::StatusCode, rate_limited: bool) -> AppError {
     match status.as_u16() {
-        401 => AppError::auth("GitHub Token 无效或已过期，请重新生成 PAT 后填入"),
+        401 => AppError::auth("GitHub 登录已失效或 Token 无效，请重新登录或重新生成 PAT"),
         403 if rate_limited => {
             AppError::network("GitHub 接口请求过于频繁（限流），请稍后再试")
         }
@@ -224,6 +227,9 @@ fn build_upload_plaintext(cfg: &AppConfig, last_at: i64) -> AppResult<Vec<u8>> {
     upload.has_sync_token = false;
     upload.sync_password.clear();
     upload.has_sync_password = false;
+    upload.sync_github_login.clear();
+    upload.sync_github_avatar.clear();
+    upload.sync_auth_method.clear();
     upload.sync_last_at = Some(last_at);
     serde_json::to_vec(&upload).map_err(|e| AppError::internal(format!("序列化配置失败：{e}")))
 }
@@ -278,6 +284,9 @@ fn prepare_downloaded_config(
     downloaded.sync_remember_password = local.sync_remember_password;
     downloaded.sync_password = local.sync_password.clone();
     downloaded.has_sync_password = !downloaded.sync_password.trim().is_empty();
+    downloaded.sync_github_login = local.sync_github_login.clone();
+    downloaded.sync_github_avatar = local.sync_github_avatar.clone();
+    downloaded.sync_auth_method = local.sync_auth_method.clone();
     downloaded.sync_last_at = Some(last_at);
     // Recompute has_* flags from the actual secret values.
     downloaded.has_ocr_remote_key = !downloaded.ocr_remote_key.trim().is_empty();
@@ -482,6 +491,9 @@ pub fn sync_status(state: State<'_, AppState>) -> AppResult<SyncStatus> {
         remember_password: cfg.sync_remember_password,
         has_saved_password: !cfg.sync_password.trim().is_empty(),
         last_at: cfg.sync_last_at,
+        github_login: cfg.sync_github_login.clone(),
+        github_avatar: cfg.sync_github_avatar.clone(),
+        auth_method: cfg.sync_auth_method.clone(),
     })
 }
 
@@ -517,6 +529,418 @@ pub fn spawn_sync_auto_pull(app: AppHandle) {
             Err(err) => logging::log_app_error("sync.auto_pull_failed", &err, &[]),
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Device Flow sign-in (OAuth App, public client id, no secret).
+// The user authorizes in the browser with a short code; we poll for an
+// access token, then auto-derive `{login}/snaptrans-config` (creating
+// the private repo if needed) and reuse the encrypted sync above.
+// Scope is `repo` (GitHub OAuth cannot scope to one repository like a
+// fine-grained PAT can); the token is DPAPI-stored and never logged.
+// ---------------------------------------------------------------------------
+
+const OAUTH_CLIENT_ID: &str = "Ov23lijLUVnEzMGtBTw0";
+const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+const ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const DEVICE_VERIFICATION_URI: &str = "https://github.com/login/device";
+const SYNC_REPO_NAME: &str = "snaptrans-config";
+
+struct PendingLogin {
+    device_code: String,
+    expires_at_ms: i64,
+    interval_secs: u64,
+}
+
+static PENDING_LOGIN: std::sync::Mutex<Option<PendingLogin>> = std::sync::Mutex::new(None);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceLoginStart {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceLoginPoll {
+    /// "pending" | "slow_down" | "authorized"
+    pub status: String,
+    pub interval: Option<u64>,
+    pub login: Option<String>,
+    pub avatar_url: Option<String>,
+    pub repo: Option<String>,
+    pub config: Option<AppConfig>,
+}
+
+fn parse_device_code_response(body: &serde_json::Value) -> AppResult<(String, DeviceLoginStart)> {
+    let get_str = |key: &str| {
+        body.get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
+    let device_code = get_str("device_code")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::auth("GitHub 登录初始化失败，请稍后重试"))?;
+    let user_code = get_str("user_code")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::auth("GitHub 登录初始化失败，请稍后重试"))?;
+    // Only ever open GitHub's own device page, whatever the payload says.
+    let verification_uri = get_str("verification_uri")
+        .filter(|u| u.starts_with("https://github.com/login/device"))
+        .unwrap_or_else(|| DEVICE_VERIFICATION_URI.to_string());
+    Ok((
+        device_code,
+        DeviceLoginStart {
+            user_code,
+            verification_uri,
+            expires_in: body
+                .get("expires_in")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(900),
+            interval: body
+                .get("interval")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .max(1),
+        },
+    ))
+}
+
+#[derive(Debug, PartialEq)]
+enum TokenPoll {
+    Pending,
+    SlowDown,
+    Authorized(String),
+}
+
+fn parse_token_response(body: &serde_json::Value) -> AppResult<TokenPoll> {
+    if let Some(token) = body.get("access_token").and_then(|v| v.as_str()) {
+        if !token.is_empty() {
+            return Ok(TokenPoll::Authorized(token.to_string()));
+        }
+    }
+    match body.get("error").and_then(|v| v.as_str()).unwrap_or("") {
+        "authorization_pending" => Ok(TokenPoll::Pending),
+        "slow_down" => Ok(TokenPoll::SlowDown),
+        "expired_token" => Err(AppError::auth(
+            "登录验证码已过期，请重新点「用 GitHub 登录」",
+        )),
+        "access_denied" => Err(AppError::auth("已取消 GitHub 授权，未登录")),
+        "incorrect_client_credentials" | "unauthorized_client" => Err(AppError::auth(
+            "GitHub 登录应用配置异常，请改用手动 Token 或联系开发者",
+        )),
+        _ => Err(AppError::auth("GitHub 登录失败，请重新尝试")),
+    }
+}
+
+/// `{login}/snaptrans-config`, validating the login charset so the
+/// slug is safe to embed in API URLs (same rule as `parse_sync_repo`).
+fn derive_sync_repo(login: &str) -> AppResult<String> {
+    let valid = !login.is_empty()
+        && login.len() <= 39
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !valid {
+        return Err(AppError::auth("GitHub 返回的用户名异常，已取消登录"));
+    }
+    Ok(format!("{login}/{SYNC_REPO_NAME}"))
+}
+
+fn parse_github_user(body: &serde_json::Value) -> AppResult<(String, String)> {
+    let login = body
+        .get("login")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::auth("无法读取 GitHub 账号信息，请重新登录"))?
+        .to_string();
+    let avatar = body
+        .get("avatar_url")
+        .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with("https://"))
+        .unwrap_or("")
+        .to_string();
+    Ok((login, avatar))
+}
+
+/// `Some(true/false)` when the repo payload states visibility.
+fn repo_is_private(body: &serde_json::Value) -> Option<bool> {
+    body.get("private").and_then(|v| v.as_bool())
+}
+
+fn form_body(pairs: &[(&str, &str)]) -> String {
+    // Values here are the public client id, fixed scope/grant strings
+    // and GitHub-issued device codes (URL-safe charset); still encode
+    // the few characters that could break the form format.
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            let encoded: String = v
+                .chars()
+                .map(|c| match c {
+                    'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
+                    c => c.to_string().bytes().map(|b| format!("%{b:02X}")).collect(),
+                })
+                .collect();
+            format!("{k}={encoded}")
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+async fn post_oauth_form(url: &str, pairs: &[(&str, &str)]) -> AppResult<serde_json::Value> {
+    let resp = send(
+        shared_http_client()
+            .post(url)
+            .timeout(REQUEST_TIMEOUT)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(form_body(pairs)),
+    )
+    .await?;
+    let status = resp.status();
+    if !status.is_success() && status != reqwest::StatusCode::BAD_REQUEST {
+        return Err(github_status_error(status, is_rate_limited(&resp)));
+    }
+    resp.json()
+        .await
+        .map_err(|_| AppError::network("GitHub 返回的数据无法解析，请稍后重试"))
+}
+
+fn open_in_browser(url: &str) {
+    // Fixed GitHub URL only (validated by callers); best effort.
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+#[tauri::command]
+pub fn open_github_device_page() {
+    open_in_browser(DEVICE_VERIFICATION_URI);
+}
+
+#[tauri::command]
+pub async fn github_login_start() -> AppResult<DeviceLoginStart> {
+    let body = post_oauth_form(
+        DEVICE_CODE_URL,
+        &[("client_id", OAUTH_CLIENT_ID), ("scope", "repo")],
+    )
+    .await?;
+    let (device_code, start) = parse_device_code_response(&body)?;
+    {
+        let mut pending = PENDING_LOGIN
+            .lock()
+            .map_err(|e| AppError::internal(format!("登录状态锁失败：{e}")))?;
+        *pending = Some(PendingLogin {
+            device_code,
+            expires_at_ms: now_epoch_ms() + (start.expires_in as i64) * 1000,
+            interval_secs: start.interval,
+        });
+    }
+    open_in_browser(&start.verification_uri);
+    logging::info("sync.github_login_started", &[]);
+    Ok(start)
+}
+
+#[tauri::command]
+pub fn github_login_cancel() {
+    if let Ok(mut pending) = PENDING_LOGIN.lock() {
+        *pending = None;
+    }
+}
+
+/// Ensures `{login}/snaptrans-config` exists and is private, creating
+/// it (auto-init) when missing. Refuses to sync into a public repo.
+async fn ensure_sync_repo(token: &str, login: &str) -> AppResult<String> {
+    let repo_slug = derive_sync_repo(login)?;
+    let repo_url = format!("{GITHUB_API_BASE}/repos/{repo_slug}");
+    let resp = send(github_request(reqwest::Method::GET, &repo_url, token)).await?;
+    let status = resp.status();
+    if status.is_success() {
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|_| AppError::network("GitHub 返回的数据无法解析，请稍后重试"))?;
+        return match repo_is_private(&body) {
+            Some(true) => Ok(repo_slug),
+            _ => Err(AppError::config(format!(
+                "仓库 {repo_slug} 不是私有仓库，已取消同步以免泄漏加密配置；请将其改为 Private 或改名后重试"
+            ))),
+        };
+    }
+    if status != reqwest::StatusCode::NOT_FOUND {
+        return Err(github_status_error(status, is_rate_limited(&resp)));
+    }
+    let resp = send(
+        github_request(
+            reqwest::Method::POST,
+            &format!("{GITHUB_API_BASE}/user/repos"),
+            token,
+        )
+        .json(&serde_json::json!({
+            "name": SYNC_REPO_NAME,
+            "private": true,
+            "auto_init": true,
+            "description": "SnapTrans encrypted config sync (private)",
+        })),
+    )
+    .await?;
+    let status = resp.status();
+    if status.is_success() {
+        logging::info("sync.repo_created", &[("repo", &repo_slug)]);
+        return Ok(repo_slug);
+    }
+    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        // Created concurrently (or name taken): re-check visibility.
+        let resp = send(github_request(reqwest::Method::GET, &repo_url, token)).await?;
+        if resp.status().is_success() {
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|_| AppError::network("GitHub 返回的数据无法解析，请稍后重试"))?;
+            if repo_is_private(&body) == Some(true) {
+                return Ok(repo_slug);
+            }
+        }
+        return Err(AppError::config(format!(
+            "无法创建私有仓库 {repo_slug}（名称可能已被占用），请检查后重试"
+        )));
+    }
+    Err(github_status_error(status, is_rate_limited(&resp)))
+}
+
+#[tauri::command]
+pub async fn github_login_poll(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<DeviceLoginPoll> {
+    let (device_code, interval_secs) = {
+        let pending = PENDING_LOGIN
+            .lock()
+            .map_err(|e| AppError::internal(format!("登录状态锁失败：{e}")))?;
+        match pending.as_ref() {
+            Some(p) if now_epoch_ms() < p.expires_at_ms => (p.device_code.clone(), p.interval_secs),
+            Some(_) => {
+                drop(pending);
+                github_login_cancel();
+                return Err(AppError::auth(
+                    "登录验证码已过期，请重新点「用 GitHub 登录」",
+                ));
+            }
+            None => {
+                return Err(AppError::auth(
+                    "没有进行中的 GitHub 登录，请重新点「用 GitHub 登录」",
+                ))
+            }
+        }
+    };
+    let body = post_oauth_form(
+        ACCESS_TOKEN_URL,
+        &[
+            ("client_id", OAUTH_CLIENT_ID),
+            ("device_code", &device_code),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ],
+    )
+    .await?;
+    let token = match parse_token_response(&body) {
+        Ok(TokenPoll::Pending) => {
+            return Ok(DeviceLoginPoll {
+                status: "pending".into(),
+                interval: Some(interval_secs),
+                login: None,
+                avatar_url: None,
+                repo: None,
+                config: None,
+            })
+        }
+        Ok(TokenPoll::SlowDown) => {
+            let new_interval = interval_secs + 5;
+            if let Ok(mut pending) = PENDING_LOGIN.lock() {
+                if let Some(p) = pending.as_mut() {
+                    p.interval_secs = new_interval;
+                }
+            }
+            return Ok(DeviceLoginPoll {
+                status: "slow_down".into(),
+                interval: Some(new_interval),
+                login: None,
+                avatar_url: None,
+                repo: None,
+                config: None,
+            });
+        }
+        Ok(TokenPoll::Authorized(token)) => token,
+        Err(err) => {
+            github_login_cancel();
+            return Err(err);
+        }
+    };
+    github_login_cancel();
+
+    let resp = send(github_request(
+        reqwest::Method::GET,
+        &format!("{GITHUB_API_BASE}/user"),
+        &token,
+    ))
+    .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(github_status_error(status, is_rate_limited(&resp)));
+    }
+    let user_body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| AppError::network("GitHub 返回的数据无法解析，请稍后重试"))?;
+    let (login, avatar) = parse_github_user(&user_body)?;
+    let repo_slug = ensure_sync_repo(&token, &login).await?;
+
+    let mut current = snapshot_config(&state)?;
+    current.sync_token = token;
+    current.has_sync_token = true;
+    current.sync_repo = repo_slug.clone();
+    current.sync_github_login = login.clone();
+    current.sync_github_avatar = avatar.clone();
+    current.sync_auth_method = "oauth".into();
+    apply_config(&app, &state, current.clone()).map_err(AppError::internal)?;
+    logging::info("sync.github_login_ok", &[("repo", &repo_slug)]);
+    let cfg = config::sanitize_for_frontend(&current);
+    let _ = app.emit("config:updated", cfg.clone());
+    Ok(DeviceLoginPoll {
+        status: "authorized".into(),
+        interval: None,
+        login: Some(login),
+        avatar_url: Some(avatar),
+        repo: Some(repo_slug),
+        config: Some(cfg),
+    })
+}
+
+#[tauri::command]
+pub fn github_logout(app: AppHandle, state: State<'_, AppState>) -> AppResult<AppConfig> {
+    github_login_cancel();
+    let mut current = snapshot_config(&state)?;
+    current.sync_token.clear();
+    current.has_sync_token = false;
+    current.sync_github_login.clear();
+    current.sync_github_avatar.clear();
+    current.sync_auth_method.clear();
+    apply_config(&app, &state, current.clone()).map_err(AppError::internal)?;
+    logging::info("sync.github_logout", &[]);
+    let cfg = config::sanitize_for_frontend(&current);
+    let _ = app.emit("config:updated", cfg.clone());
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -665,6 +1089,89 @@ mod tests {
         assert_eq!(
             github_status_error(StatusCode::INTERNAL_SERVER_ERROR, false).code(),
             "network"
+        );
+    }
+    #[test]
+    fn device_code_response_parsing() {
+        let body = serde_json::json!({
+            "device_code": "dc123", "user_code": "WDJB-MJHT",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900, "interval": 5
+        });
+        let (code, start) = parse_device_code_response(&body).unwrap();
+        assert_eq!(code, "dc123");
+        assert_eq!(start.user_code, "WDJB-MJHT");
+        assert_eq!(start.interval, 5);
+        // Hostile verification_uri falls back to GitHub's own page.
+        let evil = serde_json::json!({
+            "device_code": "x", "user_code": "AAAA-BBBB",
+            "verification_uri": "https://evil.example/phish"
+        });
+        let (_, start) = parse_device_code_response(&evil).unwrap();
+        assert_eq!(start.verification_uri, DEVICE_VERIFICATION_URI);
+        assert!(parse_device_code_response(&serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn token_poll_state_machine() {
+        assert_eq!(
+            parse_token_response(&serde_json::json!({"error": "authorization_pending"})).unwrap(),
+            TokenPoll::Pending
+        );
+        assert_eq!(
+            parse_token_response(&serde_json::json!({"error": "slow_down"})).unwrap(),
+            TokenPoll::SlowDown
+        );
+        assert_eq!(
+            parse_token_response(&serde_json::json!({"access_token": "gho_x"})).unwrap(),
+            TokenPoll::Authorized("gho_x".into())
+        );
+        for err in [
+            "expired_token",
+            "access_denied",
+            "incorrect_client_credentials",
+        ] {
+            let e = parse_token_response(&serde_json::json!({"error": err})).unwrap_err();
+            assert_eq!(e.code(), "auth", "{err}");
+        }
+    }
+
+    #[test]
+    fn derive_repo_and_user_parsing() {
+        assert_eq!(
+            derive_sync_repo("seerking").unwrap(),
+            "seerking/snaptrans-config"
+        );
+        for bad in ["", "-x", "x-", "a/b", "a b", "a.b"] {
+            assert!(derive_sync_repo(bad).is_err(), "{bad:?}");
+        }
+        let (login, avatar) = parse_github_user(&serde_json::json!({
+            "login": "seerking", "avatar_url": "https://avatars.githubusercontent.com/u/1"
+        }))
+        .unwrap();
+        assert_eq!(login, "seerking");
+        assert!(avatar.starts_with("https://"));
+        assert!(parse_github_user(&serde_json::json!({})).is_err());
+        assert_eq!(
+            repo_is_private(&serde_json::json!({"private": true})),
+            Some(true)
+        );
+        assert_eq!(
+            repo_is_private(&serde_json::json!({"private": false})),
+            Some(false)
+        );
+        assert_eq!(repo_is_private(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn form_body_encodes_reserved_chars() {
+        assert_eq!(
+            form_body(&[("client_id", "Ov23"), ("scope", "repo")]),
+            "client_id=Ov23&scope=repo"
+        );
+        assert_eq!(
+            form_body(&[("grant_type", "urn:ietf:params:oauth:grant-type:device_code")]),
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
         );
     }
 }

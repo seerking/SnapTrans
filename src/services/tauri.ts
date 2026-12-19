@@ -11,6 +11,8 @@ import {
   type RapidOcrProgressEvent,
   type RapidOcrStatus,
   type SyncStatus,
+  type DeviceLoginStart,
+  type DeviceLoginPoll,
   type TranslateChunkEvent,
   type UpdateInfo,
   type UpdateProgressEvent,
@@ -506,4 +508,32 @@ export async function getSyncStatus(): Promise<SyncStatus> {
     };
   }
   return invoke<SyncStatus>("sync_status");
+}
+
+/** GitHub Device Flow sign-in for config sync. */
+export async function githubLoginStart(): Promise<DeviceLoginStart> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持 GitHub 登录");
+  }
+  return invoke<DeviceLoginStart>("github_login_start");
+}
+
+export async function githubLoginPoll(): Promise<DeviceLoginPoll> {
+  return invoke<DeviceLoginPoll>("github_login_poll");
+}
+
+export async function githubLoginCancel(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("github_login_cancel");
+  }
+}
+
+export async function githubLogout(): Promise<AppConfig> {
+  return invoke<AppConfig>("github_logout");
+}
+
+export async function openGithubDevicePage(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_github_device_page");
+  }
 }

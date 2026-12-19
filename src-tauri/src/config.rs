@@ -211,6 +211,15 @@ pub struct AppConfig {
     /// Epoch milliseconds of the last successful upload/download.
     #[serde(default)]
     pub sync_last_at: Option<i64>,
+    /// GitHub login from Device Flow sign-in (empty for manual PAT).
+    /// Local identity only: never uploaded, preserved on download.
+    #[serde(default)]
+    pub sync_github_login: String,
+    #[serde(default)]
+    pub sync_github_avatar: String,
+    /// "oauth" | "pat" | "" — how `sync_token` was obtained.
+    #[serde(default)]
+    pub sync_auth_method: String,
 }
 
 impl AppConfig {
@@ -279,6 +288,9 @@ impl Default for AppConfig {
             sync_password: String::new(),
             has_sync_password: false,
             sync_last_at: None,
+            sync_github_login: String::new(),
+            sync_github_avatar: String::new(),
+            sync_auth_method: String::new(),
             shortcuts: ShortcutConfig {
                 screenshot: "Alt+Q".into(),
                 selection: "Alt+D".into(),
