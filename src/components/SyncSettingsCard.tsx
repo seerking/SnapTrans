@@ -1,8 +1,25 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { CloudDownload, CloudUpload, Eye, EyeOff, Loader2, Save } from "lucide-react";
+import {
+  CloudDownload,
+  CloudUpload,
+  Eye,
+  EyeOff,
+  Loader2,
+  LogIn,
+  LogOut,
+  Save,
+} from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
-import { syncDownload, syncUpload } from "../services/tauri";
+import {
+  githubLoginCancel,
+  githubLoginPoll,
+  githubLoginStart,
+  githubLogout,
+  openGithubDevicePage,
+  syncDownload,
+  syncUpload,
+} from "../services/tauri";
 import { formatIpcError } from "../utils/format";
 
 /**
@@ -20,6 +37,9 @@ export function SyncSettingsCard() {
     syncRememberPassword,
     hasSyncPassword,
     syncLastAt,
+    syncGithubLogin,
+    syncGithubAvatar,
+    syncAuthMethod,
     updateConfig,
     syncConfig,
   } = useAppStore(
@@ -30,6 +50,9 @@ export function SyncSettingsCard() {
       syncRememberPassword: Boolean(s.config.syncRememberPassword),
       hasSyncPassword: Boolean(s.config.hasSyncPassword),
       syncLastAt: s.config.syncLastAt ?? null,
+      syncGithubLogin: s.config.syncGithubLogin ?? "",
+      syncGithubAvatar: s.config.syncGithubAvatar ?? "",
+      syncAuthMethod: s.config.syncAuthMethod ?? "",
       updateConfig: s.updateConfig,
       syncConfig: s.syncConfig,
     }))
@@ -45,9 +68,76 @@ export function SyncSettingsCard() {
     null
   );
 
+  const [loginCode, setLoginCode] = useState<string | null>(null);
+  const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
     setRepoDraft(syncRepo);
   }, [syncRepo]);
+
+  useEffect(
+    () => () => {
+      if (pollTimer.current) clearTimeout(pollTimer.current);
+    },
+    []
+  );
+
+  const stopPolling = () => {
+    if (pollTimer.current) clearTimeout(pollTimer.current);
+    pollTimer.current = null;
+    setLoginCode(null);
+  };
+
+  const pollLogin = (intervalSec: number) => {
+    pollTimer.current = setTimeout(async () => {
+      try {
+        const res = await githubLoginPoll();
+        if (res.status === "authorized") {
+          stopPolling();
+          if (res.config) syncConfig(res.config);
+          setResult({
+            ok: true,
+            message: `已登录 GitHub（${res.login ?? ""}），同步仓库 ${res.repo ?? ""} 已就绪。设好加密密码后点上传/下载即可。`,
+          });
+        } else {
+          pollLogin(res.interval ?? intervalSec);
+        }
+      } catch (err) {
+        stopPolling();
+        setResult({ ok: false, message: formatIpcError(err) });
+      }
+    }, Math.max(intervalSec, 1) * 1000);
+  };
+
+  const handleGithubLogin = async () => {
+    setResult(null);
+    try {
+      const start = await githubLoginStart();
+      setLoginCode(start.userCode);
+      pollLogin(start.interval);
+    } catch (err) {
+      setResult({ ok: false, message: formatIpcError(err) });
+    }
+  };
+
+  const handleCancelLogin = async () => {
+    stopPolling();
+    await githubLoginCancel();
+  };
+
+  const handleLogout = async () => {
+    setBusy("save");
+    setResult(null);
+    try {
+      const cfg = await githubLogout();
+      syncConfig(cfg);
+      setResult({ ok: true, message: "已退出 GitHub 登录，本机 Token 已清除" });
+    } catch (err) {
+      setResult({ ok: false, message: formatIpcError(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
 
   /** Persists repo/token drafts so upload/download use what's on screen. */
   const saveDrafts = async () => {
@@ -56,6 +146,7 @@ export function SyncSettingsCard() {
       syncRepo: repoDraft.trim(),
       syncToken: token,
       hasSyncToken: Boolean(token) || hasSyncToken,
+      ...(token ? { syncAuthMethod: "pat", syncGithubLogin: "", syncGithubAvatar: "" } : {}),
     });
     if (token) {
       setTokenDraft("");
@@ -140,8 +231,8 @@ export function SyncSettingsCard() {
             配置同步（GitHub 私有仓库）
           </h2>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            配置（含 API Key）先用你的密码加密，再存到你自己的私有仓库；换电脑时填同样的
-            Token 和密码即可恢复。
+            配置（含 API Key）先用你的密码加密，再存到你自己的私有仓库；换电脑时登录
+            GitHub 并输入同一加密密码即可恢复。
           </p>
         </div>
         <span className="shrink-0 text-[10px] text-slate-400">
@@ -151,6 +242,79 @@ export function SyncSettingsCard() {
         </span>
       </div>
 
+      {syncAuthMethod === "oauth" && syncGithubLogin ? (
+        <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 dark:border-emerald-900/60 dark:bg-emerald-950/40">
+          <span className="flex items-center gap-2">
+            {syncGithubAvatar ? (
+              <img
+                src={syncGithubAvatar}
+                alt=""
+                className="h-6 w-6 rounded-full"
+              />
+            ) : null}
+            <span className="font-medium text-emerald-700 dark:text-emerald-300">
+              已登录 GitHub：{syncGithubLogin}
+            </span>
+            <span className="text-[10px] text-slate-400">{syncRepo}</span>
+          </span>
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void handleLogout()}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+            aria-label="退出 GitHub 登录"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            退出登录
+          </button>
+        </div>
+      ) : loginCode ? (
+        <div className="space-y-1.5 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-2 dark:border-sky-900/60 dark:bg-sky-950/40">
+          <p className="text-slate-600 dark:text-slate-300">
+            已打开浏览器，在 GitHub 页面输入验证码完成授权：
+          </p>
+          <p className="text-center font-mono text-lg font-bold tracking-widest text-sky-700 dark:text-sky-300">
+            {loginCode}
+          </p>
+          <p className="flex items-center justify-center gap-2 text-[10px] text-slate-400">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            等待授权中…
+            <button
+              type="button"
+              onClick={() => void openGithubDevicePage()}
+              className="underline hover:text-sky-600"
+              aria-label="重新打开 GitHub 授权页面"
+            >
+              重新打开授权页
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCancelLogin()}
+              className="underline hover:text-rose-500"
+              aria-label="取消 GitHub 登录"
+            >
+              取消
+            </button>
+          </p>
+        </div>
+      ) : (
+        <button
+          type="button"
+          disabled={busy !== null}
+          onClick={() => void handleGithubLogin()}
+          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 font-medium text-white transition hover:opacity-90 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+          aria-label="用 GitHub 登录"
+        >
+          <LogIn className="h-4 w-4" />
+          用 GitHub 登录（自动创建私有同步仓库）
+        </button>
+      )}
+
+      <details className="rounded-lg border border-slate-200/70 px-2.5 py-1.5 dark:border-slate-700/70">
+        <summary className="cursor-pointer text-[11px] text-slate-500">
+          高级选项：手动填写仓库与 Token（PAT）
+        </summary>
+        <div className="space-y-2.5 pt-2">
       <label className="block space-y-1">
         <span className="text-slate-500">私有仓库（owner/repo）</span>
         <input
@@ -204,6 +368,9 @@ export function SyncSettingsCard() {
           </button>
         </span>
       </label>
+
+        </div>
+      </details>
 
       <label className="block space-y-1">
         <span className="text-slate-500">

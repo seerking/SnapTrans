@@ -76,6 +76,11 @@ export interface AppConfig {
   hasSyncPassword?: boolean;
   /** Epoch milliseconds of the last successful upload/download. */
   syncLastAt?: number | null;
+  /** GitHub login from Device Flow sign-in (empty for manual PAT). */
+  syncGithubLogin?: string;
+  syncGithubAvatar?: string;
+  /** "oauth" | "pat" | "" */
+  syncAuthMethod?: string;
 }
 
 /** Result of the `sync_status` command. */
@@ -86,6 +91,26 @@ export interface SyncStatus {
   rememberPassword: boolean;
   hasSavedPassword: boolean;
   lastAt?: number | null;
+  githubLogin?: string;
+  githubAvatar?: string;
+  authMethod?: string;
+}
+
+/** Device Flow start: show `userCode`, browser opens verificationUri. */
+export interface DeviceLoginStart {
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export interface DeviceLoginPoll {
+  status: "pending" | "slow_down" | "authorized";
+  interval?: number | null;
+  login?: string | null;
+  avatarUrl?: string | null;
+  repo?: string | null;
+  config?: AppConfig | null;
 }
 
 /** Structured IPC error from the Rust side (`crate::error::AppError`). */
@@ -215,6 +240,9 @@ export const DEFAULT_CONFIG: AppConfig = {
   syncPassword: "",
   hasSyncPassword: false,
   syncLastAt: null,
+  syncGithubLogin: "",
+  syncGithubAvatar: "",
+  syncAuthMethod: "",
   shortcuts: {
     screenshot: "Alt+Q",
     selection: "Alt+D",

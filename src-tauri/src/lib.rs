@@ -311,6 +311,11 @@ pub fn run() {
             commands::sync_upload,
             commands::sync_download,
             commands::sync_status,
+            commands::github_login_start,
+            commands::github_login_poll,
+            commands::github_login_cancel,
+            commands::github_logout,
+            commands::open_github_device_page,
             perf::record_perf_sample,
             commands::ocr_image_base64,
         ])
