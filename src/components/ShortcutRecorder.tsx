@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { formatIpcError } from "../utils/format";
 import { Keyboard, X } from "lucide-react";
 import { resumeShortcuts, suspendShortcuts } from "../services/tauri";
 
@@ -135,7 +136,7 @@ export function ShortcutRecorder({
           await onChangeRef.current("");
           await stopRecording(unchanged);
         } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
+          setError(formatIpcError(err));
           await stopRecording(true);
         }
         return;
@@ -171,7 +172,7 @@ export function ShortcutRecorder({
         await onChangeRef.current(combo);
         await stopRecording(unchanged);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatIpcError(err));
         await stopRecording(true);
       }
     };
@@ -233,7 +234,7 @@ export function ShortcutRecorder({
               try {
                 await onChangeRef.current("");
               } catch (err) {
-                setError(err instanceof Error ? err.message : String(err));
+                setError(formatIpcError(err));
               }
             }}
             title="清除快捷键"

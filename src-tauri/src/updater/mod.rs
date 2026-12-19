@@ -1,9 +1,11 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
 use crate::commands::AppState;
+use crate::download::{AtomicProgress, DownloadGuard};
+use crate::error::{AppError, AppResult};
 
 static UPDATE_DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -29,17 +31,17 @@ pub struct UpdateProgressEvent {
     pub status: String,
 }
 
-pub async fn check_for_update(app: &AppHandle) -> Result<UpdateInfo, String> {
+pub async fn check_for_update(app: &AppHandle) -> AppResult<UpdateInfo> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
 
     let updater = app
         .updater()
-        .map_err(|e| format!("初始化更新器失败: {e}"))?;
+        .map_err(|e| AppError::engine(format!("初始化更新器失败: {e}")))?;
 
     let update = updater
         .check()
         .await
-        .map_err(|e| format!("检查更新失败: {e}"))?;
+        .map_err(|e| AppError::network(format!("检查更新失败: {e}")))?;
 
     match update {
         Some(u) => {
@@ -72,12 +74,17 @@ pub async fn check_for_update(app: &AppHandle) -> Result<UpdateInfo, String> {
     }
 }
 
+/// Holds the shared single-flight download guard for the update download
+/// and additionally clears `AppState::updating` on drop. The plugin owns the
+/// actual (signed) download+install, so the Range-resume downloader in
+/// `crate::download` does not apply here; only the guard and the
+/// percent-throttled progress accumulator are shared.
 struct UpdateFlagGuard {
     app: AppHandle,
+    _download_guard: DownloadGuard<'static>,
 }
 impl Drop for UpdateFlagGuard {
     fn drop(&mut self) {
-        UPDATE_DOWNLOAD_IN_PROGRESS.store(false, Ordering::SeqCst);
         if let Some(state) = self.app.try_state::<AppState>() {
             state.updating.store(false, Ordering::SeqCst);
         }
@@ -100,20 +107,21 @@ pub async fn download_and_install(
     app: AppHandle,
     _download_url: String,
     _asset_name: String,
-) -> Result<(), String> {
-    if UPDATE_DOWNLOAD_IN_PROGRESS
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("更新正在下载中，请勿重复点击".into());
-    }
-    let _guard = UpdateFlagGuard { app: app.clone() };
+) -> AppResult<()> {
+    let download_guard = DownloadGuard::try_acquire(
+        &UPDATE_DOWNLOAD_IN_PROGRESS,
+        "更新正在下载中，请勿重复点击",
+    )?;
+    let _guard = UpdateFlagGuard {
+        app: app.clone(),
+        _download_guard: download_guard,
+    };
 
     let updater = app
         .updater()
         .map_err(|e| {
             emit_update_error(&app);
-            format!("初始化更新器失败: {e}")
+            AppError::engine(format!("初始化更新器失败: {e}"))
         })?;
 
     let update = updater
@@ -121,11 +129,11 @@ pub async fn download_and_install(
         .await
         .map_err(|e| {
             emit_update_error(&app);
-            format!("检查更新失败: {e}")
+            AppError::network(format!("检查更新失败: {e}"))
         })?
         .ok_or_else(|| {
             emit_update_error(&app);
-            "当前已是最新版本".to_string()
+            AppError::download("当前已是最新版本")
         })?;
 
     let _ = app.emit(
@@ -138,26 +146,17 @@ pub async fn download_and_install(
         },
     );
 
-    let downloaded_acc = AtomicU64::new(0);
-    let last_percent = AtomicU8::new(0);
+    let progress = AtomicProgress::new();
     let app_for_progress = app.clone();
     let app_for_finish = app.clone();
 
     update
         .download_and_install(
             move |chunk_length, content_length| {
-                let downloaded = downloaded_acc
-                    .fetch_add(chunk_length as u64, Ordering::SeqCst)
-                    + chunk_length as u64;
                 let total = content_length.unwrap_or(0);
-                let percent = if total > 0 {
-                    ((downloaded * 100) / total).min(100) as u8
-                } else {
-                    0
-                };
-                let prev = last_percent.load(Ordering::SeqCst);
-                if percent != prev || (total > 0 && downloaded == total) {
-                    last_percent.store(percent, Ordering::SeqCst);
+                if let Some((downloaded, total, percent)) =
+                    progress.add_chunk(chunk_length as u64, total)
+                {
                     let _ = app_for_progress.emit(
                         "update:progress",
                         UpdateProgressEvent {
@@ -191,13 +190,14 @@ pub async fn download_and_install(
         .await
         .map_err(|e| {
             emit_update_error(&app);
-            format!("下载并安装更新失败: {e}")
+            AppError::download(format!("下载并安装更新失败: {e}"))
         })?;
 
-    // On Windows NSIS passive mode, tauri-plugin-updater hands off process exit/relaunch to the installer
-    #[cfg(not(target_os = "windows"))]
-    app.restart();
-
-    #[cfg(target_os = "windows")]
-    Ok(())
+    // On Windows NSIS passive mode, tauri-plugin-updater hands off process
+    // exit/relaunch to the installer; elsewhere restart explicitly.
+    if cfg!(target_os = "windows") {
+        Ok(())
+    } else {
+        app.restart()
+    }
 }

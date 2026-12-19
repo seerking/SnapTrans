@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useShallow } from "zustand/react/shallow";
 import { Cloud, Loader2 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
+import { formatIpcError } from "../utils/format";
 
 export function RemoteOcrCard() {
   const { ocrEngine, ocrRemoteUrl, hasOcrRemoteKey, updateConfig } = useAppStore(
@@ -79,7 +80,7 @@ export function RemoteOcrCard() {
       });
       setTestResult({ ok: true, msg: res });
     } catch (e) {
-      setTestResult({ ok: false, msg: String(e) });
+      setTestResult({ ok: false, msg: formatIpcError(e) });
     } finally {
       setTesting(false);
     }

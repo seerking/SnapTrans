@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::time::Duration;
 use tauri::AppHandle;
 
+use crate::error::{AppError, AppResult};
+
 use super::common::{emit_chunk, truncate_snippet};
 use super::types::TranslateChunkEvent;
 
@@ -29,7 +31,7 @@ enum SseLineAction {
     Done,
 }
 
-fn parse_sse_line(raw_line: &str) -> Result<SseLineAction, String> {
+fn parse_sse_line(raw_line: &str) -> AppResult<SseLineAction> {
     let line = raw_line.trim();
     if !line.starts_with("data:") {
         return Ok(SseLineAction::Continue);
@@ -55,7 +57,19 @@ fn parse_sse_line(raw_line: &str) -> Result<SseLineAction, String> {
                 .and_then(|m| m.as_str())
                 .or_else(|| e.as_str())
         }) {
-            return Err(format!("服务端流式错误: {}", truncate_snippet(msg, 300)));
+            let message = format!("服务端流式错误: {}", truncate_snippet(msg, 300));
+            let lower = msg.to_ascii_lowercase();
+            return Err(
+                if lower.contains("api key")
+                    || lower.contains("unauthorized")
+                    || lower.contains("401")
+                    || lower.contains("403")
+                {
+                    AppError::auth(message)
+                } else {
+                    AppError::engine(message)
+                },
+            );
         }
     }
 
@@ -71,7 +85,7 @@ pub(super) async fn consume_openai_sse(
     app: &AppHandle,
     request_id: &str,
     response: reqwest::Response,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let mut stream = response.bytes_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut pending_delta = String::new();
@@ -80,9 +94,9 @@ pub(super) async fn consume_openai_sse(
 
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(45), stream.next())
         .await
-        .map_err(|_| "流式读取超时（45秒无新数据）".to_string())?
+        .map_err(|_| AppError::network("流式读取超时（45秒无新数据）"))?
     {
-        let bytes = chunk.map_err(|e| format!("读取流失败: {e}"))?;
+        let bytes = chunk.map_err(|e| AppError::network(format!("读取流失败: {e}")))?;
         buf.extend_from_slice(&bytes);
 
         let mut cursor = 0usize;
@@ -125,7 +139,9 @@ pub(super) async fn consume_openai_sse(
             buf.drain(..cursor);
         }
         if buf.len() > MAX_SSE_LINE_BYTES {
-            return Err("服务端返回了异常超长的非 SSE 响应行，已中止读取".into());
+            return Err(AppError::engine(
+                "服务端返回了异常超长的非 SSE 响应行，已中止读取",
+            ));
         }
     }
 
@@ -191,13 +207,14 @@ mod tests {
     fn sse_embedded_error_object() {
         let err =
             parse_sse_line(r#"data: {"error":{"message":"rate limited","code":429}}"#).unwrap_err();
-        assert!(err.contains("rate limited"), "{err}");
+        assert!(err.message().contains("rate limited"), "{err}");
     }
 
     #[test]
     fn sse_embedded_error_string() {
         let err = parse_sse_line(r#"data: {"error":"invalid api key"}"#).unwrap_err();
-        assert!(err.contains("invalid api key"), "{err}");
+        assert!(err.message().contains("invalid api key"), "{err}");
+        assert_eq!(err.code(), "auth");
     }
 
     #[test]

@@ -6,6 +6,7 @@ use super::window::show_main_window_at;
 use super::{AppState, ClipboardSuppressGuard};
 use crate::capture::{self, CapturedScreen, OcrRegion};
 use crate::config::OcrEngineKind;
+use crate::error::{AppError, AppResult};
 use crate::ocr;
 
 pub async fn run_ocr_on_capture(
@@ -183,7 +184,7 @@ pub async fn run_ocr_on_capture(
 /// Extracts text from a Base64-encoded PNG image (pasted, dragged, or chosen from disk)
 /// using the user's configured OCR engine with automatic local fallback.
 #[tauri::command]
-pub async fn ocr_image_base64(app: AppHandle, image_base64: String) -> Result<String, String> {
+pub async fn ocr_image_base64(app: AppHandle, image_base64: String) -> AppResult<String> {
     let (preferred_engine, remote_url, remote_key) = app
         .state::<AppState>()
         .config
@@ -197,7 +198,7 @@ pub async fn ocr_image_base64(app: AppHandle, image_base64: String) -> Result<St
         })
         .unwrap_or_else(|_| (OcrEngineKind::default(), String::new(), String::new()));
 
-    let mut primary_err: Option<String> = None;
+    let mut primary_err: Option<AppError> = None;
 
     if preferred_engine == OcrEngineKind::RemoteOcr {
         match ocr::remote::recognize_base64(&remote_url, &remote_key, &image_base64).await {
@@ -233,19 +234,24 @@ pub async fn ocr_image_base64(app: AppHandle, image_base64: String) -> Result<St
             }
         }
 
-        let png_bytes = ocr::decode_base64(&image_base64)?;
-        let (bgra, w, h) = ocr::decode_png_to_bgra8(&png_bytes)?;
+        let png_bytes = ocr::decode_base64(&image_base64).map_err(AppError::engine)?;
+        let (bgra, w, h) = ocr::decode_png_to_bgra8(&png_bytes).map_err(AppError::engine)?;
         match ocr::recognize_windows_bgra8(&bgra, w, h) {
             Ok(text) => Ok(text),
             Err(win_err) => {
-                if let Some(err) = rapid_err.or(primary_err) {
-                    Err(format!("{err}；Windows OCR 兜底失败: {win_err}"))
-                } else {
-                    Err(win_err)
+                // Keep the primary engine's error category (e.g. remote OCR
+                // auth) while preserving the combined message wording.
+                let primary = rapid_err.map(AppError::engine).or(primary_err);
+                match primary {
+                    Some(err) => {
+                        let message = format!("{}；Windows OCR 兜底失败: {win_err}", err.message());
+                        Err(err.with_message(message))
+                    }
+                    None => Err(AppError::engine(win_err)),
                 }
             }
         }
     })
     .await
-    .map_err(|e| format!("图片 OCR 线程异常: {e}"))?
+    .map_err(|e| AppError::internal(format!("图片 OCR 线程异常: {e}")))?
 }

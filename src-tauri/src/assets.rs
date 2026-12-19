@@ -12,6 +12,8 @@
 //! "latest" release.
 
 use sha2::{Digest, Sha256};
+
+use crate::error::{AppError, AppResult};
 use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
@@ -74,26 +76,26 @@ pub const HUNYUAN_MODEL: PinnedAsset = PinnedAsset {
 /// Streams `path` and checks it against the pinned size and SHA-256 digest.
 /// Callers must delete the file and abort installation on `Err` — a mismatch
 /// means the bytes are corrupted or were tampered with in transit/mirror.
-pub fn verify_pinned_file(path: &Path, asset: &PinnedAsset) -> Result<(), String> {
+pub fn verify_pinned_file(path: &Path, asset: &PinnedAsset) -> AppResult<()> {
     let meta =
-        std::fs::metadata(path).map_err(|e| format!("无法读取 {} 文件信息: {e}", asset.label))?;
+        std::fs::metadata(path).map_err(|e| AppError::io(format!("无法读取 {} 文件信息: {e}", asset.label)))?;
     if meta.len() != asset.size_bytes {
-        return Err(format!(
+        return Err(AppError::download(format!(
             "{} 文件大小校验失败（期望 {} 字节，实际 {} 字节），已拒绝安装，请切换下载源重试",
             asset.label,
             asset.size_bytes,
             meta.len()
-        ));
+        )));
     }
 
     let mut file =
-        File::open(path).map_err(|e| format!("无法打开 {} 文件校验: {e}", asset.label))?;
+        File::open(path).map_err(|e| AppError::io(format!("无法打开 {} 文件校验: {e}", asset.label)))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 256 * 1024];
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| format!("读取 {} 文件校验失败: {e}", asset.label))?;
+            .map_err(|e| AppError::io(format!("读取 {} 文件校验失败: {e}", asset.label)))?;
         if n == 0 {
             break;
         }
@@ -101,10 +103,10 @@ pub fn verify_pinned_file(path: &Path, asset: &PinnedAsset) -> Result<(), String
     }
     let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if !digest.eq_ignore_ascii_case(asset.sha256_hex) {
-        return Err(format!(
+        return Err(AppError::download(format!(
             "{} SHA-256 校验失败，下载内容与官方 {} 版本不一致，已拒绝安装，请切换下载源重试",
             asset.label, asset.version
-        ));
+        )));
     }
     Ok(())
 }
@@ -118,28 +120,30 @@ pub fn verify_pinned_file(path: &Path, asset: &PinnedAsset) -> Result<(), String
 ///   hosts (e.g. a LAN Ollama), so keys and text never cross the public
 ///   internet in plaintext.
 /// - Other schemes, missing hosts, and embedded credentials are rejected.
-pub fn validate_remote_endpoint(raw_url: &str, label: &str) -> Result<(), String> {
+pub fn validate_remote_endpoint(raw_url: &str, label: &str) -> AppResult<()> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
-        return Err(format!("未配置{label}地址"));
+        return Err(AppError::config(format!("未配置{label}地址")));
     }
     let parsed =
-        reqwest::Url::parse(trimmed).map_err(|_| format!("{label}地址格式不正确: {trimmed}"))?;
+        reqwest::Url::parse(trimmed).map_err(|_| AppError::config(format!("{label}地址格式不正确: {trimmed}")))?;
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(format!("{label}地址不能包含用户名/密码"));
+        return Err(AppError::config(format!("{label}地址不能包含用户名/密码")));
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| format!("{label}地址缺少主机名: {trimmed}"))?;
+        .ok_or_else(|| AppError::config(format!("{label}地址缺少主机名: {trimmed}")))?;
 
     match parsed.scheme() {
         "https" => Ok(()),
         "http" if is_private_host(host) => Ok(()),
-        "http" => Err(format!(
+        "http" => Err(AppError::config(format!(
             "{label}地址使用了不安全的 http://，API Key 与文本会明文传输；请改用 https://（本机/局域网地址除外）"
-        )),
-        scheme => Err(format!("{label}地址协议不受支持: {scheme}://")),
+        ))),
+        scheme => Err(AppError::config(format!(
+            "{label}地址协议不受支持: {scheme}://"
+        ))),
     }
 }
 

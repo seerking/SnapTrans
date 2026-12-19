@@ -3620,6 +3620,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "thiserror 2.0.21",
  "tokio",
  "windows",
  "zip",

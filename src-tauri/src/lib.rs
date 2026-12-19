@@ -2,6 +2,8 @@ mod assets;
 mod capture;
 mod commands;
 mod config;
+mod download;
+mod error;
 mod local_llm;
 mod mouse_hook;
 mod native_overlay;
