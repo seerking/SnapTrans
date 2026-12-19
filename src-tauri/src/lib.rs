@@ -11,6 +11,7 @@ mod native_overlay;
 mod native_radial;
 mod native_trigger;
 mod ocr;
+mod perf;
 mod providers;
 mod security;
 mod shortcuts;
@@ -137,6 +138,8 @@ fn spawn_idle_watchdog(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Cold-start mark: process entry -> end of setup (see perf.rs).
+    let cold_start = std::time::Instant::now();
     // Best-effort early init so a panic during builder/setup is still
     // logged; setup re-inits with Tauri's authoritative app-data path.
     if let Some(dir) = logging::default_log_dir() {
@@ -156,7 +159,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| {
+        .setup(move |app| {
             if let Ok(data_dir) = app.path().app_data_dir() {
                 logging::init(data_dir.join("logs"));
             }
@@ -259,6 +262,7 @@ pub fn run() {
                 });
             }
 
+            perf::record("cold_start", cold_start);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -294,6 +298,7 @@ pub fn run() {
             commands::delete_rapid_ocr,
             commands::test_remote_ocr,
             commands::export_diagnostics,
+            perf::record_perf_sample,
             commands::ocr_image_base64,
         ])
         .build(tauri::generate_context!())

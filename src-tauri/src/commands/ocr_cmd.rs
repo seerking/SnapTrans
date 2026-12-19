@@ -16,6 +16,8 @@ pub async fn run_ocr_on_capture(
     region: OcrRegion,
     copy_only: bool,
 ) -> Result<String, String> {
+    // Perf mark: region confirmed -> OCR text ready (duration only).
+    let ocr_started = std::time::Instant::now();
     // Anchor main window just below the captured selection box
     let anchor = (
         captured.bounds.x + region.x,
@@ -116,6 +118,8 @@ pub async fn run_ocr_on_capture(
             }
         }
     };
+
+    crate::perf::record("screenshot_ocr", ocr_started);
 
     if copy_only {
         if let Ok(ref text) = ocr_res {

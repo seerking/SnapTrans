@@ -143,6 +143,9 @@ mod win_hook {
                             }
                         }
                         MouseAction::SelectUp(mut x, mut y, mut was_ibeam) => {
+                            // Perf mark: selection mouse-up (dequeued)
+                            // -> badge/radial shown; duration only.
+                            let selection_at = Instant::now();
                             // Coalesce queued SelectUp bursts (e.g. triple-click or stale backlog)
                             while let Ok(next) = rx.try_recv() {
                                 match next {
@@ -214,10 +217,10 @@ mod win_hook {
 
                             match mode {
                                 SelectionMode::Badge => {
-                                    commands::show_trigger_badge_at(&app_for_task, x, y);
+                                    commands::show_trigger_badge_at(&app_for_task, x, y, Some(selection_at));
                                 }
                                 SelectionMode::Radial => {
-                                    commands::show_radial_menu_at(&app_for_task, x, y);
+                                    commands::show_radial_menu_at(&app_for_task, x, y, Some(selection_at));
                                 }
                                 SelectionMode::Auto => {
                                     let _ = commands::capture_selection_text_inner(

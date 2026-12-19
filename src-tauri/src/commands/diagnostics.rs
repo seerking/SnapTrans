@@ -72,6 +72,9 @@ pub async fn export_diagnostics(app: AppHandle, state: State<'_, AppState>) -> A
          [配置摘要（已脱敏）]\n\
          {}\
          \n\
+         [性能打点（仅耗时，毫秒）]\n\
+         {}\n\
+         \n\
          [最近日志（UTC，单文件上限 1 MiB，保留 5 个）]\n\
          {}\n",
         logging::format_timestamp(now),
@@ -81,6 +84,7 @@ pub async fn export_diagnostics(app: AppHandle, state: State<'_, AppState>) -> A
         std::env::consts::FAMILY,
         engine_status,
         summary,
+        crate::perf::summary(),
         {
             let tail = logging::recent_log_tail(64 * 1024);
             if tail.trim().is_empty() {

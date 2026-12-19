@@ -40,6 +40,7 @@ import {
 } from "../services/tauri";
 import { isLocalProviderUrl, unwrapOcrLines, formatIpcError } from "../utils/format";
 import { REFINE_PRESETS, guessSpeechLang, imageBlobToPngBase64 } from "./translator/helpers";
+import { nowMs, recordPerfSince } from "../utils/perf";
 
 export function TranslatorCard() {
   const {
@@ -49,6 +50,7 @@ export function TranslatorCard() {
     translatedText,
     effectiveTargetLang,
     autoFlippedLabel,
+    resultFromCache,
     isTranslating,
     errorMessage,
     ocrNotice,
@@ -81,6 +83,7 @@ export function TranslatorCard() {
       translatedText: s.translatedText,
       effectiveTargetLang: s.effectiveTargetLang,
       autoFlippedLabel: s.autoFlippedLabel,
+      resultFromCache: s.resultFromCache,
       isTranslating: s.isTranslating,
       errorMessage: s.errorMessage,
       ocrNotice: s.ocrNotice,
@@ -128,9 +131,11 @@ export function TranslatorCard() {
   const handleExtractImage = async (blob: Blob) => {
     setErrorMessage(null);
     setIsExtractingImage(true);
+    const ocrStartedAtMs = nowMs();
     try {
       const pngBase64 = await imageBlobToPngBase64(blob);
       const extracted = await ocrImageBase64(pngBase64);
+      recordPerfSince("ocr_image_extract", ocrStartedAtMs);
       const trimmed = extracted.trim();
       if (!trimmed) {
         setErrorMessage("未在图片中识别到文字");
@@ -547,6 +552,7 @@ export function TranslatorCard() {
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3.5 py-2 dark:border-slate-800/80 dark:bg-slate-900/60">
         <div className="flex items-center gap-1">
           <select
+            aria-label="源语言"
             value={config.sourceLang}
             onChange={(e) => safeRun(setSourceLang(e.target.value))}
             className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
@@ -569,6 +575,7 @@ export function TranslatorCard() {
           </button>
 
           <select
+            aria-label="目标语言"
             value={config.targetLang}
             onChange={(e) => safeRun(setTargetLang(e.target.value))}
             className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
@@ -582,6 +589,7 @@ export function TranslatorCard() {
         </div>
 
         <select
+          aria-label="翻译引擎"
           value={config.activeProviderId}
           onChange={(e) => safeRun(setActiveProvider(e.target.value))}
           className="max-w-[170px] truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
@@ -605,6 +613,7 @@ export function TranslatorCard() {
               <input
                 value={historyQuery}
                 onChange={(e) => setHistoryQuery(e.target.value)}
+                aria-label="搜索历史翻译"
                 placeholder={`搜索 ${history.length} 条历史翻译...`}
                 className="w-full rounded-lg border border-slate-200 bg-white py-1 pr-2 pl-6 text-[11px] outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
               />
@@ -618,6 +627,8 @@ export function TranslatorCard() {
               }}
               title="清空全部历史"
               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-rose-500 transition hover:bg-rose-50 dark:hover:bg-rose-950/40"
+            
+              aria-label="清空全部历史"
             >
               <Trash2 className="h-3 w-3" />
               清空
@@ -642,6 +653,8 @@ export function TranslatorCard() {
                       ? "border-sky-300 bg-sky-50/70 dark:border-sky-700 dark:bg-sky-950/40"
                       : "border-transparent bg-white/80 hover:border-slate-200 dark:bg-slate-900/60 dark:hover:border-slate-700"
                   }`}
+                
+                  aria-label={`历史记录：${item.sourceText}`}
                 >
                   <p className="truncate text-[11px] font-medium text-slate-700 dark:text-slate-200">
                     {item.sourceText}
@@ -661,6 +674,7 @@ export function TranslatorCard() {
         {/* Source Text Area */}
         <section className="flex shrink-0 flex-col rounded-xl border border-slate-200/80 bg-slate-50/60 p-2.5 focus-within:border-sky-400/80 focus-within:bg-white dark:border-slate-800 dark:bg-slate-800/40 dark:focus-within:bg-slate-800/80">
           <textarea
+            aria-label="原文输入"
             value={sourceText}
             onChange={(e) => setSourceText(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -689,6 +703,8 @@ export function TranslatorCard() {
                         ? "bg-sky-100 text-sky-600 dark:bg-sky-500/20 dark:text-sky-300"
                         : "text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
                     }`}
+                  
+                    aria-label={speakingSide === "source" ? "停止朗读" : "朗读原文"}
                   >
                     {speakingSide === "source" ? (
                       <VolumeX className="h-3 w-3" />
@@ -702,6 +718,8 @@ export function TranslatorCard() {
                     onClick={handleMergeLines}
                     title="合并多余换行并重译"
                     className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-slate-500 transition hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
+                  
+                    aria-label="合并多余换行并重译"
                   >
                     <WrapText className="h-3 w-3" />
                     去换行
@@ -711,6 +729,8 @@ export function TranslatorCard() {
                     onClick={() => void handleCopySource()}
                     title="复制原文"
                     className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-slate-500 transition hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
+                  
+                    aria-label="复制原文"
                   >
                     {copiedSource ? (
                       <Check className="h-3 w-3 text-emerald-500" />
@@ -734,6 +754,8 @@ export function TranslatorCard() {
                   type="button"
                   onClick={clear}
                   className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-slate-500 transition hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
+                
+                  aria-label="清空原文与译文"
                 >
                   <Eraser className="h-3.5 w-3.5" />
                   清空
@@ -745,6 +767,8 @@ export function TranslatorCard() {
                   type="button"
                   onClick={() => void stopTranslation()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500 px-3 py-1 text-xs font-medium text-white shadow-xs transition hover:bg-rose-600"
+                
+                  aria-label="停止翻译"
                 >
                   <Square className="h-3 w-3 fill-current" />
                   停止
@@ -755,6 +779,8 @@ export function TranslatorCard() {
                   disabled={!sourceText.trim()}
                   onClick={() => void translate()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-sky-500 to-teal-500 px-3 py-1 text-xs font-medium text-white shadow-xs transition hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-45"
+                
+                  aria-label="秒译（开始翻译）"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
                   秒译
@@ -785,9 +811,31 @@ export function TranslatorCard() {
                   {autoFlippedLabel}
                 </span>
               )}
+              {resultFromCache && translatedText && (
+                <span
+                  title="相同原文、语向与引擎命中本地历史，未发送请求；点「重新翻译」可强制刷新"
+                  className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                >
+                  缓存
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1">
+              {translatedText && !isTranslating && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void translate(undefined, false, { bypassCache: true })
+                  }
+                  aria-label="重新翻译（绕过缓存）"
+                  title="重新翻译（绕过缓存，重新请求引擎）"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-slate-500 transition hover:bg-sky-100/70 hover:text-sky-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-300"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  重新翻译
+                </button>
+              )}
               <button
                 type="button"
                 disabled={!translatedText}
@@ -819,6 +867,8 @@ export function TranslatorCard() {
                 onClick={() => void handlePasteBack()}
                 title="隐藏窗口并自动粘贴回原应用 (Ctrl+V)"
                 className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-500 transition hover:bg-teal-100/70 hover:text-teal-700 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-teal-300"
+              
+                aria-label="隐藏窗口并自动粘贴回原应用 (Ctrl+V)"
               >
                 <CornerDownLeft className="h-3.5 w-3.5" />
                 回填
@@ -830,6 +880,8 @@ export function TranslatorCard() {
                 onClick={() => void handleCopyTarget()}
                 title="复制译文 (Ctrl+Shift+C)"
                 className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-500 transition hover:bg-sky-100/70 hover:text-sky-700 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-300"
+              
+                aria-label="复制译文 (Ctrl+Shift+C)"
               >
                 {copiedTarget ? (
                   <>
@@ -856,6 +908,8 @@ export function TranslatorCard() {
                     onClick={() => setErrorMessage(null)}
                     title="关闭提示"
                     className="shrink-0 rounded p-0.5 text-rose-400 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-900/50"
+                  
+                    aria-label="关闭提示"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -864,8 +918,12 @@ export function TranslatorCard() {
                   {sourceText.trim() && (
                     <button
                       type="button"
-                      onClick={() => void translate()}
+                      onClick={() =>
+                        void translate(undefined, false, { bypassCache: true })
+                      }
                       className="inline-flex items-center gap-1 rounded-md bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-500/25 dark:text-rose-200"
+                    
+                      aria-label="重试翻译"
                     >
                       <RotateCcw className="h-3 w-3" />
                       重试
@@ -880,6 +938,8 @@ export function TranslatorCard() {
                       )
                     }
                     className="inline-flex items-center gap-1 rounded-md bg-white/80 px-2 py-0.5 text-[11px] font-medium text-slate-700 transition hover:bg-white dark:bg-slate-800 dark:text-slate-200"
+                  
+                    aria-label="前往配置"
                   >
                     <Settings className="h-3 w-3" />
                     前往配置
@@ -919,6 +979,8 @@ export function TranslatorCard() {
                     )
                   }
                   className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-teal-500 to-sky-500 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:opacity-95"
+                
+                  aria-label={needsHunyuanInstall ? "前往一键下载离线模型" : "前往配置 API Key"}
                 >
                   <Cpu className="h-3.5 w-3.5" />
                   {needsHunyuanInstall ? "前往一键下载离线模型" : "前往配置 API Key"}
@@ -943,6 +1005,8 @@ export function TranslatorCard() {
                       type="button"
                       onClick={() => void refineTranslation(preset.prompt)}
                       className="rounded-md border border-sky-200/80 bg-white/80 px-2 py-0.5 text-[11px] text-slate-600 transition hover:border-sky-400 hover:bg-sky-50 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:border-sky-500/70 dark:hover:text-sky-300"
+                    
+                      aria-label={preset.label}
                     >
                       {preset.label}
                     </button>
@@ -961,6 +1025,7 @@ export function TranslatorCard() {
                         void refineTranslation(inst);
                       }
                     }}
+                    aria-label="译后追问或精调指令"
                     placeholder="译后追问或精调（如：改成邮件语气、补充例句）..."
                     className="min-w-0 flex-1 rounded-lg border border-slate-200/90 bg-white/90 px-2.5 py-1 text-[11px] text-slate-700 placeholder-slate-400 outline-none focus:border-sky-400 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-200 dark:placeholder-slate-500"
                   />
@@ -975,6 +1040,8 @@ export function TranslatorCard() {
                     }}
                     title="发送精调指令"
                     className="inline-flex shrink-0 items-center justify-center rounded-lg bg-sky-500 p-1.5 text-white transition hover:bg-sky-600 disabled:cursor-not-allowed disabled:opacity-40"
+                  
+                    aria-label="发送精调指令"
                   >
                     <SendHorizontal className="h-3 w-3" />
                   </button>

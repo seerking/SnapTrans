@@ -453,6 +453,19 @@ export async function subscribeOcrExtracted(
   });
 }
 
+/**
+ * Reports one frontend timing sample (duration only, no content) to
+ * the Rust perf registry for the diagnostics summary. Metric names
+ * are allow-listed on the Rust side.
+ */
+export async function reportPerfSample(
+  metric: string,
+  elapsedMs: number
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("record_perf_sample", { metric, elapsedMs });
+}
+
 /** Exports a secret-free diagnostics report; resolves to the saved file path. */
 export async function exportDiagnostics(): Promise<string> {
   if (!isTauriRuntime()) {

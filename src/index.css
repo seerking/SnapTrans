@@ -12,6 +12,27 @@
   }
 }
 
+/* Keyboard focus must stay visible even where utilities remove the
+   default outline (outline-none); mouse focus is unaffected. */
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid #0ea5e9;
+  outline-offset: 1px;
+}
+
+.dark button:focus-visible,
+.dark select:focus-visible,
+.dark input:focus-visible,
+.dark textarea:focus-visible,
+.dark a:focus-visible,
+.dark [tabindex]:focus-visible {
+  outline-color: #38bdf8;
+}
+
 /* Subtle Fluent-style scrollbar */
 ::-webkit-scrollbar {
   width: 6px;

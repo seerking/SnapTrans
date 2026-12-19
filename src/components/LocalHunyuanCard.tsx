@@ -111,6 +111,8 @@ export function LocalHunyuanCard() {
             disabled={busy}
             onClick={() => void installHunyuan(mirror)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-teal-500 to-sky-500 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:opacity-95 disabled:opacity-50"
+          
+            aria-label="一键下载并启用混元离线模型"
           >
             {busy ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -135,6 +137,8 @@ export function LocalHunyuanCard() {
                 disabled={busy}
                 onClick={() => void setActiveProvider("hunyuan-local")}
                 className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-teal-700 disabled:opacity-50"
+              
+                aria-label="设为当前引擎（混元离线）"
               >
                 <CheckCircle2 className="h-3 w-3" />
                 设为当前引擎
@@ -147,6 +151,8 @@ export function LocalHunyuanCard() {
                 disabled={busy}
                 onClick={() => void stopHunyuan()}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+              
+                aria-label="停止混元模型释放内存"
               >
                 <Square className="h-3 w-3" />
                 停止释放内存
@@ -157,6 +163,8 @@ export function LocalHunyuanCard() {
                 disabled={busy}
                 onClick={() => void startHunyuan()}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              
+                aria-label="预热启动混元模型"
               >
                 {busy ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -184,6 +192,8 @@ export function LocalHunyuanCard() {
                   ? "bg-rose-500 font-medium text-white"
                   : "text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
               }`}
+            
+              aria-label="删除本地模型释放磁盘空间"
             >
               <Trash2 className="h-3 w-3" />
               {confirmDelete ? "确认删除?" : "删除"}

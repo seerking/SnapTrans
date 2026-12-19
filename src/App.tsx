@@ -1,6 +1,13 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { TranslatorCard } from "./components/TranslatorCard";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { Onboarding } from "./components/Onboarding";
+import {
+  isOnboardingCompleted,
+  markOnboardingCompleted,
+  shouldShowOnboarding,
+} from "./utils/onboarding";
+import { recordPerf } from "./utils/perf";
 import { useAppStore } from "./store/useAppStore";
 import {
   hideCurrentWindow,
@@ -29,6 +36,31 @@ function guessSpeechLangQuick(text: string): string {
 export default function App() {
   const activeView = useAppStore((s) => s.activeView);
   const themeMode = useAppStore((s) => s.config.themeMode ?? "system");
+  const configLoaded = useAppStore((s) => s.configLoaded);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const onboardingDecidedRef = useRef(false);
+
+  // First-run guide: decide once, after real config + history are in.
+  // Returning users (existing config/history) never see it; the
+  // completion flag is recorded either way so it stays one-time.
+  useEffect(() => {
+    if (!configLoaded || onboardingDecidedRef.current) return;
+    onboardingDecidedRef.current = true;
+    const st = useAppStore.getState();
+    if (
+      shouldShowOnboarding(
+        isOnboardingCompleted(),
+        st.config,
+        st.history.length
+      )
+    ) {
+      setOnboardingOpen(true);
+    } else {
+      markOnboardingCompleted();
+    }
+    // WebView navigation start -> config loaded + first paint ready.
+    recordPerf("frontend_ready", performance.now());
+  }, [configLoaded]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -136,8 +168,16 @@ export default function App() {
   }, []);
 
   return (
-    <div className="h-screen w-screen p-1.5">
+    <div className="relative h-screen w-screen p-1.5">
       {activeView === "settings" ? <SettingsPanel /> : <TranslatorCard />}
+      {onboardingOpen && (
+        <Onboarding
+          onClose={() => {
+            markOnboardingCompleted();
+            setOnboardingOpen(false);
+          }}
+        />
+      )}
     </div>
   );
 }
