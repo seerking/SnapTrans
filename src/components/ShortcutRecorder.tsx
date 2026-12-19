@@ -218,6 +218,8 @@ export function ShortcutRecorder({
               : "border-slate-200 bg-white text-slate-700 hover:border-sky-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
           }`}
           title="点击后直接按下键盘组合键，Esc 取消，Backspace 清空"
+        
+          aria-label={`${label}快捷键，点击后直接按下键盘组合键，Esc 取消，Backspace 清空`}
         >
           <span className="truncate">
             {recording ? preview || "请按下快捷键..." : value || "未绑定"}
@@ -239,6 +241,8 @@ export function ShortcutRecorder({
             }}
             title="清除快捷键"
             className="ml-1 rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-600 dark:hover:bg-slate-700"
+          
+            aria-label="清除快捷键"
           >
             <X className="h-3 w-3" />
           </button>

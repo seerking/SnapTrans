@@ -276,6 +276,8 @@ export function SettingsPanel() {
           type="button"
           onClick={() => setActiveView("translator")}
           className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+        
+          aria-label="返回翻译页"
         >
           <ArrowLeft className="h-4 w-4" />
           返回
@@ -304,6 +306,8 @@ export function SettingsPanel() {
                 ? "bg-white text-sky-600 shadow-xs dark:bg-slate-800 dark:text-sky-400"
                 : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
             }`}
+          
+            aria-label={tab.label}
           >
             {tab.label}
           </button>
@@ -339,6 +343,8 @@ export function SettingsPanel() {
                 disabled={checkingUpdate || !!updateProgress}
                 onClick={() => void checkForUpdates(false)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              
+                aria-label="检查更新"
               >
                 {checkingUpdate ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -370,6 +376,8 @@ export function SettingsPanel() {
                       disabled={!!updateProgress}
                       onClick={() => void installUpdate()}
                       className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-sky-500 to-teal-500 px-2.5 py-1 text-xs font-medium text-white shadow-xs transition hover:opacity-95 disabled:opacity-50"
+                    
+                      aria-label="下载并安装更新"
                     >
                       {updateProgress ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -419,6 +427,8 @@ export function SettingsPanel() {
                 disabled={exportingDiagnostics}
                 onClick={() => void handleExportDiagnostics()}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              
+                aria-label="导出诊断报告"
               >
                 {exportingDiagnostics ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -521,6 +531,8 @@ export function SettingsPanel() {
                           ? "border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300"
                           : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
                       }`}
+                    
+                      aria-label={item.label}
                     >
                       <div className="text-[11px] font-medium">{item.label}</div>
                       <div className="mt-0.5 text-[10px] opacity-75">{item.desc}</div>
@@ -574,6 +586,8 @@ export function SettingsPanel() {
                         ? "border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300"
                         : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
                     }`}
+                  
+                    aria-label={item.label}
                   >
                     <div className="text-[11px] font-medium">{item.label}</div>
                     <div className="mt-0.5 text-[10px] opacity-75">{item.desc}</div>
@@ -625,6 +639,8 @@ export function SettingsPanel() {
                             ? "bg-sky-500 text-white shadow-xs"
                             : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
                         }`}
+                      
+                        aria-label={opt.label}
                       >
                         {opt.label}
                       </button>
@@ -703,6 +719,8 @@ export function SettingsPanel() {
                 disabled={!configLoaded}
                 onClick={() => void handleAddProvider()}
                 className="inline-flex items-center gap-1 rounded-lg bg-sky-500 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-sky-600 disabled:opacity-50"
+              
+                aria-label="新增引擎"
               >
                 <Plus className="h-3.5 w-3.5" />
                 新增引擎
@@ -720,6 +738,8 @@ export function SettingsPanel() {
                       ? "border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300"
                       : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
                   } ${!p.enabled ? "opacity-50" : ""}`}
+                
+                  aria-label={p.name}
                 >
                   {p.name}
                 </button>
@@ -744,6 +764,8 @@ export function SettingsPanel() {
                           })
                         }
                         className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600 transition hover:border-sky-300 hover:text-sky-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      
+                        aria-label={`快速填充 ${preset.name}`}
                       >
                         {preset.name}
                       </button>
@@ -807,6 +829,8 @@ export function SettingsPanel() {
                               setDraft({ ...draft, apiKey: "", hasApiKey: false })
                             }
                             className="text-slate-400 underline hover:text-rose-500"
+                          
+                            aria-label="清除已保存的 API Key"
                           >
                             清除
                           </button>
@@ -832,6 +856,8 @@ export function SettingsPanel() {
                         onClick={() => setShowApiKey((v) => !v)}
                         title={showApiKey ? "隐藏 API Key" : "显示 API Key"}
                         className="absolute right-1.5 rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      
+                        aria-label={showApiKey ? "隐藏 API Key" : "显示 API Key"}
                       >
                         {showApiKey ? (
                           <EyeOff className="h-3.5 w-3.5" />
@@ -898,6 +924,8 @@ export function SettingsPanel() {
                     disabled={editableProviders.length <= 1}
                     onClick={() => void handleDeleteProvider()}
                     className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-rose-500 transition hover:bg-rose-50 disabled:opacity-35 dark:hover:bg-rose-950/40"
+                  
+                    aria-label="删除当前引擎"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     删除
@@ -909,6 +937,8 @@ export function SettingsPanel() {
                       disabled={testing}
                       onClick={() => void handleTestConnection()}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    
+                      aria-label="测试连接"
                     >
                       {testing ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -922,6 +952,8 @@ export function SettingsPanel() {
                       type="button"
                       onClick={() => void handleSaveProvider()}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-sky-500 to-teal-500 px-3 py-1.5 font-medium text-white shadow-xs transition hover:opacity-95"
+                    
+                      aria-label={savedTip ? "已保存" : "保存配置"}
                     >
                       <Save className="h-3.5 w-3.5" />
                       {savedTip ? "已保存" : "保存配置"}

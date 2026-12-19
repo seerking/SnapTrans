@@ -94,6 +94,8 @@ export function RapidOcrCard() {
                 ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"
                 : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
             }`}
+          
+            aria-label={item.label}
           >
             {item.label}
           </button>
@@ -122,6 +124,8 @@ export function RapidOcrCard() {
             disabled={busy}
             onClick={() => void installRapidOcrEngine(mirror)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-500 to-sky-500 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:opacity-95 disabled:opacity-50"
+          
+            aria-label="一键下载 RapidOCR"
           >
             {busy ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -146,6 +150,8 @@ export function RapidOcrCard() {
                 disabled={busy}
                 onClick={() => void stopRapidOcrEngine()}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+              
+                aria-label="停止 RapidOCR 进程"
               >
                 <Square className="h-3 w-3" />
                 停止进程
@@ -168,6 +174,8 @@ export function RapidOcrCard() {
                   ? "bg-rose-500 font-medium text-white"
                   : "text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
               }`}
+            
+              aria-label={confirmDelete ? "确认删除 RapidOCR" : "删除 RapidOCR"}
             >
               <Trash2 className="h-3 w-3" />
               {confirmDelete ? "确认删除?" : "删除"}

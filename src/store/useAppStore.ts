@@ -36,12 +36,15 @@ import {
 } from "../services/tauri";
 import { unwrapOcrLines, formatIpcError } from "../utils/format";
 import {
+  findCachedTranslation,
   isPredominantlyChinese,
   loadPersistedHistory,
-  MAX_HISTORY_ITEMS,
   persistHistory,
+  upsertHistoryEntry,
   type HistoryItem,
+  type HistoryKind,
 } from "./history";
+import { nowMs, recordPerfSince } from "../utils/perf";
 
 export type { HistoryItem };
 
@@ -54,6 +57,9 @@ let initPromise: Promise<void> | null = null;
 let pendingDeltaReqId: string | null = null;
 let pendingDeltaText = "";
 let pendingDeltaRafId: number | null = null;
+
+// Perf mark for translate -> first streamed chunk (duration only).
+let firstChunkMark: { requestId: string; startedAtMs: number } | null = null;
 
 function clearPendingDelta() {
   if (pendingDeltaRafId !== null && typeof cancelAnimationFrame !== "undefined") {
@@ -80,6 +86,11 @@ interface AppState {
   ocrNotice: string | null;
   activeRequestId: string | null;
   activeRequestSourceText: string | null;
+  activeRequestKind: HistoryKind | null;
+  activeRequestSourceLang: string | null;
+  activeRequestProviderId: string | null;
+  /** True when the shown result came from the history cache, no request sent. */
+  resultFromCache: boolean;
 
   history: HistoryItem[];
   historyIndex: number;
@@ -113,7 +124,11 @@ interface AppState {
   updateConfig: (partial: Partial<AppConfig>) => Promise<void>;
   upsertProvider: (provider: ProviderConfig) => Promise<void>;
   removeProvider: (providerId: string) => Promise<void>;
-  translate: (overrideText?: string, fromIncoming?: boolean) => Promise<void>;
+  translate: (
+    overrideText?: string,
+    fromIncoming?: boolean,
+    options?: { bypassCache?: boolean }
+  ) => Promise<void>;
   runQuickAction: (text: string, action: QuickAction) => Promise<void>;
   refineTranslation: (instruction: string) => Promise<void>;
   stopTranslation: () => Promise<void>;
@@ -174,6 +189,10 @@ export const useAppStore = create<AppState>((set, get) => {
     ocrNotice: null,
     activeRequestId: null,
     activeRequestSourceText: null,
+    activeRequestKind: null,
+    activeRequestSourceLang: null,
+    activeRequestProviderId: null,
+    resultFromCache: false,
 
     history: initialHistory,
     // Sentinel `history.length` means "not viewing a past entry yet", so Prev lands on the newest entry
@@ -252,7 +271,8 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    setSourceText: (text) => set({ sourceText: text, errorMessage: null, ocrNotice: null }),
+    setSourceText: (text) =>
+      set({ sourceText: text, errorMessage: null, ocrNotice: null, resultFromCache: false }),
 
     setSourceLang: async (lang) => {
       const next = { ...get().config, sourceLang: lang };
@@ -352,7 +372,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ config: next });
     },
 
-    translate: async (overrideText, fromIncoming = false) => {
+    translate: async (overrideText, fromIncoming = false, options) => {
       if (!get().configLoaded) {
         await get().init();
       }
@@ -363,6 +383,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       const text = rawSource.trim();
       if (!text) return;
+      const translateStartedAtMs = nowMs();
 
       clearPendingDelta();
       const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -380,6 +401,44 @@ export const useAppStore = create<AppState>((set, get) => {
         autoFlippedLabel = "自动: 中 → 英";
       }
 
+      // Translation cache: identical source + language pair + provider
+      // replays the newest history entry instead of sending a request.
+      // "重新翻译" passes bypassCache to force a fresh result.
+      if (!options?.bypassCache) {
+        const hit = findCachedTranslation(get().history, {
+          sourceText: text,
+          sourceLang,
+          targetLang: resolvedTarget,
+          providerId: activeProviderId,
+        });
+        if (hit) {
+          const prevReq = get().activeRequestId;
+          if (prevReq) {
+            void cancelTranslation(prevReq).catch(() => {});
+          }
+          firstChunkMark = null;
+          set({
+            sourceText: rawSource,
+            translatedText: hit.item.translatedText,
+            effectiveTargetLang: resolvedTarget,
+            autoFlippedLabel,
+            isTranslating: false,
+            errorMessage: null,
+            ocrNotice: null,
+            activeRequestId: null,
+            activeRequestSourceText: null,
+            activeRequestKind: null,
+            activeRequestSourceLang: null,
+            activeRequestProviderId: null,
+            resultFromCache: true,
+            historyIndex: hit.index,
+          });
+          recordPerfSince("cache_hit", translateStartedAtMs);
+          return;
+        }
+      }
+
+      firstChunkMark = { requestId, startedAtMs: translateStartedAtMs };
       set({
         sourceText: rawSource,
         translatedText: "",
@@ -390,6 +449,10 @@ export const useAppStore = create<AppState>((set, get) => {
         ocrNotice: null,
         activeRequestId: requestId,
         activeRequestSourceText: rawSource,
+        activeRequestKind: "translate",
+        activeRequestSourceLang: sourceLang,
+        activeRequestProviderId: activeProviderId,
+        resultFromCache: false,
       });
 
       try {
@@ -406,6 +469,9 @@ export const useAppStore = create<AppState>((set, get) => {
           isTranslating: false,
           activeRequestId: null,
           activeRequestSourceText: null,
+          activeRequestKind: null,
+          activeRequestSourceLang: null,
+          activeRequestProviderId: null,
           errorMessage: formatIpcError(err),
         });
       }
@@ -443,6 +509,10 @@ export const useAppStore = create<AppState>((set, get) => {
         errorMessage: null,
         activeRequestId: requestId,
         activeRequestSourceText: source,
+        activeRequestKind: "action",
+        activeRequestSourceLang: get().config.sourceLang,
+        activeRequestProviderId: activeProviderId,
+        resultFromCache: false,
       });
 
       try {
@@ -459,6 +529,9 @@ export const useAppStore = create<AppState>((set, get) => {
           isTranslating: false,
           activeRequestId: null,
           activeRequestSourceText: null,
+          activeRequestKind: null,
+          activeRequestSourceLang: null,
+          activeRequestProviderId: null,
           errorMessage: formatIpcError(err),
         });
       }
@@ -483,6 +556,10 @@ export const useAppStore = create<AppState>((set, get) => {
         errorMessage: null,
         activeRequestId: requestId,
         activeRequestSourceText: sourceText,
+        activeRequestKind: "refine",
+        activeRequestSourceLang: config.sourceLang,
+        activeRequestProviderId: config.activeProviderId,
+        resultFromCache: false,
       });
 
       try {
@@ -501,6 +578,9 @@ export const useAppStore = create<AppState>((set, get) => {
           isTranslating: false,
           activeRequestId: null,
           activeRequestSourceText: null,
+          activeRequestKind: null,
+          activeRequestSourceLang: null,
+          activeRequestProviderId: null,
           errorMessage: formatIpcError(err),
         });
       }
@@ -513,6 +593,9 @@ export const useAppStore = create<AppState>((set, get) => {
         isTranslating: false,
         activeRequestId: null,
         activeRequestSourceText: null,
+        activeRequestKind: null,
+        activeRequestSourceLang: null,
+        activeRequestProviderId: null,
       });
       await cancelTranslation(reqId ?? undefined).catch(() => {});
     },
@@ -522,13 +605,24 @@ export const useAppStore = create<AppState>((set, get) => {
 
       if (event.error) {
         clearPendingDelta();
+        if (firstChunkMark?.requestId === event.requestId) {
+          firstChunkMark = null;
+        }
         set({
           isTranslating: false,
           activeRequestId: null,
           activeRequestSourceText: null,
+          activeRequestKind: null,
+          activeRequestSourceLang: null,
+          activeRequestProviderId: null,
           errorMessage: formatIpcError(event.error),
         });
         return;
+      }
+
+      if (event.delta && firstChunkMark?.requestId === event.requestId) {
+        recordPerfSince("translate_first_chunk", firstChunkMark.startedAtMs);
+        firstChunkMark = null;
       }
 
       const flushNow = (extraDelta: string, done: boolean) => {
@@ -552,15 +646,13 @@ export const useAppStore = create<AppState>((set, get) => {
               sourceText: state.activeRequestSourceText ?? state.sourceText,
               translatedText: nextTranslated,
               targetLang: state.effectiveTargetLang ?? state.config.targetLang,
+              sourceLang:
+                state.activeRequestSourceLang ?? state.config.sourceLang,
+              providerId:
+                state.activeRequestProviderId ?? state.config.activeProviderId,
+              kind: state.activeRequestKind ?? "translate",
             };
-            const deduped = state.history.filter(
-              (h) =>
-                !(
-                  h.sourceText === entry.sourceText &&
-                  h.targetLang === entry.targetLang
-                )
-            );
-            nextHistory = [...deduped, entry].slice(-MAX_HISTORY_ITEMS);
+            nextHistory = upsertHistoryEntry(state.history, entry);
             nextIndex = nextHistory.length - 1;
             persistHistory(nextHistory);
           }
@@ -570,6 +662,9 @@ export const useAppStore = create<AppState>((set, get) => {
             isTranslating: !done,
             activeRequestId: done ? null : state.activeRequestId,
             activeRequestSourceText: done ? null : state.activeRequestSourceText,
+            activeRequestKind: done ? null : state.activeRequestKind,
+            activeRequestSourceLang: done ? null : state.activeRequestSourceLang,
+            activeRequestProviderId: done ? null : state.activeRequestProviderId,
             history: nextHistory,
             historyIndex: nextIndex,
           };
@@ -623,6 +718,9 @@ export const useAppStore = create<AppState>((set, get) => {
         isTranslating: false,
         activeRequestId: null,
         activeRequestSourceText: null,
+        activeRequestKind: null,
+        activeRequestSourceLang: null,
+        activeRequestProviderId: null,
       });
       get().setActiveView("translator");
     },
@@ -638,11 +736,15 @@ export const useAppStore = create<AppState>((set, get) => {
         sourceText: text,
         translatedText: "",
         autoFlippedLabel: null,
+        resultFromCache: false,
         errorMessage: copied ? null : copyError ?? "写入剪贴板失败，请点击下方「原文」手动复制",
         ocrNotice: copied ? `已提取 ${charCount} 字并复制到剪贴板` : null,
         isTranslating: false,
         activeRequestId: null,
         activeRequestSourceText: null,
+        activeRequestKind: null,
+        activeRequestSourceLang: null,
+        activeRequestProviderId: null,
       });
       get().setActiveView("translator");
     },
@@ -655,11 +757,15 @@ export const useAppStore = create<AppState>((set, get) => {
         sourceText: "",
         translatedText: "",
         autoFlippedLabel: null,
+        resultFromCache: false,
         errorMessage: null,
         ocrNotice: null,
         isTranslating: false,
         activeRequestId: null,
         activeRequestSourceText: null,
+        activeRequestKind: null,
+        activeRequestSourceLang: null,
+        activeRequestProviderId: null,
         historyIndex: state.history.length,
       }));
     },
@@ -687,8 +793,12 @@ export const useAppStore = create<AppState>((set, get) => {
         sourceText: item.sourceText,
         translatedText: item.translatedText,
         autoFlippedLabel: null,
+        resultFromCache: false,
         activeRequestId: null,
         activeRequestSourceText: null,
+        activeRequestKind: null,
+        activeRequestSourceLang: null,
+        activeRequestProviderId: null,
         errorMessage: null,
         isTranslating: false,
       });

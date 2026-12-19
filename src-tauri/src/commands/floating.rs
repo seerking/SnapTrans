@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 use super::AppState;
@@ -82,7 +82,7 @@ pub fn set_trigger_hover_paused(app: AppHandle, paused: bool) {
 }
 
 /// Shows the 36x36 native Win32 floating icon near `(x, y)` without stealing focus or spawning WebView2.
-pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
+pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32, selection_at: Option<Instant>) {
     hide_radial_menu(app);
     let state = app.state::<AppState>();
     if let Ok(mut guard) = state.badge_anchor.lock() {
@@ -104,6 +104,9 @@ pub fn show_trigger_badge_at(app: &AppHandle, x: i32, y: i32) {
         }
 
         if let Some(actual_rect) = crate::native_trigger::show_at_on_main_thread(&app_ui, x, y) {
+            if let Some(started) = selection_at {
+                crate::perf::record("selection_to_badge", started);
+            }
             if let Some(st) = app_ui.try_state::<AppState>() {
                 if let Ok(mut rect) = st.trigger_rect.lock() {
                     *rect = actual_rect;
@@ -180,7 +183,7 @@ pub fn set_radial_hover_paused_inner(app: &AppHandle, paused: bool) {
     }
 }
 
-pub fn show_radial_menu_at(app: &AppHandle, x: i32, y: i32) {
+pub fn show_radial_menu_at(app: &AppHandle, x: i32, y: i32, selection_at: Option<Instant>) {
     hide_trigger_badge(app);
     let state = app.state::<AppState>();
     if let Ok(mut guard) = state.radial_anchor.lock() {
@@ -200,6 +203,9 @@ pub fn show_radial_menu_at(app: &AppHandle, x: i32, y: i32) {
             }
         }
         if let Some(actual_rect) = crate::native_radial::show_at_on_main_thread(&app_ui, x, y) {
+            if let Some(started) = selection_at {
+                crate::perf::record("selection_to_radial", started);
+            }
             if let Some(st) = app_ui.try_state::<AppState>() {
                 if let Ok(mut rect) = st.radial_rect.lock() {
                     *rect = actual_rect;
@@ -218,6 +224,6 @@ pub fn expand_radial_from_badge(app: &AppHandle) {
         .and_then(|s| s.badge_anchor.lock().ok().and_then(|g| *g));
     hide_trigger_badge(app);
     if let Some((x, y)) = anchor {
-        show_radial_menu_at(app, x, y);
+        show_radial_menu_at(app, x, y, None);
     }
 }

@@ -141,6 +141,8 @@ export function RemoteOcrCard() {
                   type="button"
                   onClick={() => void handleClearKey()}
                   className="text-slate-400 underline hover:text-rose-500"
+                
+                  aria-label="清除远程 OCR Token"
                 >
                   清除
                 </button>
@@ -182,6 +184,8 @@ export function RemoteOcrCard() {
           disabled={testing || saving}
           onClick={() => void handleTest()}
           className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-3 py-1 text-[11px] font-medium text-white transition hover:bg-sky-700 disabled:opacity-50"
+        
+          aria-label="测试远程 OCR 连接"
         >
           {testing && <Loader2 className="h-3 w-3 animate-spin" />}
           {testing ? "测试中..." : "测试连接"}
