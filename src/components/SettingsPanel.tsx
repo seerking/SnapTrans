@@ -26,6 +26,7 @@ import { ShortcutRecorder } from "./ShortcutRecorder";
 import { LocalHunyuanCard } from "./LocalHunyuanCard";
 import { RapidOcrCard } from "./RapidOcrCard";
 import { RemoteOcrCard } from "./RemoteOcrCard";
+import { SyncSettingsCard } from "./SyncSettingsCard";
 
 const LLM_PRESETS = [
   {
@@ -745,6 +746,7 @@ export function SettingsPanel() {
         )}
 
         {activeTab === "providers" && (
+          <>
           <section className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5">
@@ -1008,6 +1010,8 @@ export function SettingsPanel() {
               </div>
             )}
           </section>
+          <SyncSettingsCard />
+          </>
         )}
       </div>
     </div>

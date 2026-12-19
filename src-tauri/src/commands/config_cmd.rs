@@ -20,6 +20,19 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 pub fn save_config(
     app: AppHandle,
     state: State<'_, AppState>,
+    config: AppConfig,
+) -> Result<(), String> {
+    apply_config(&app, &state, config)
+}
+
+/// Persists `config` and applies every side effect (global shortcuts,
+/// autostart, theme, mouse hook, clipboard watcher), rolling side
+/// effects back if the disk write fails. Shared by the `save_config`
+/// command and config-sync download, so a downloaded config behaves
+/// exactly like one saved from Settings.
+pub(crate) fn apply_config(
+    app: &AppHandle,
+    state: &AppState,
     mut config: AppConfig,
 ) -> Result<(), String> {
     let (prev_shortcuts, prev_autostart, prev_clip_watch) = {
@@ -42,8 +55,8 @@ pub fn save_config(
     let was_suspended = state.shortcuts_suspended.swap(false, Ordering::SeqCst);
 
     if shortcuts_changed || was_suspended {
-        if let Err(err) = shortcuts::reload_shortcuts(&app, &config.shortcuts) {
-            let _ = shortcuts::reload_shortcuts(&app, &prev_shortcuts);
+        if let Err(err) = shortcuts::reload_shortcuts(app, &config.shortcuts) {
+            let _ = shortcuts::reload_shortcuts(app, &prev_shortcuts);
             return Err(err);
         }
     }
@@ -51,19 +64,19 @@ pub fn save_config(
     if prev_autostart != config.launch_at_startup {
         if let Err(err) = security::set_launch_at_startup(config.launch_at_startup) {
             if shortcuts_changed || was_suspended {
-                let _ = shortcuts::reload_shortcuts(&app, &prev_shortcuts);
+                let _ = shortcuts::reload_shortcuts(app, &prev_shortcuts);
             }
             return Err(err);
         }
     }
 
-    if let Err(err) = config::save_config(&app, &config) {
+    if let Err(err) = config::save_config(app, &config) {
         // Rollback side effects so disk, registry, and global shortcuts never diverge
         if prev_autostart != config.launch_at_startup {
             let _ = security::set_launch_at_startup(prev_autostart);
         }
         if shortcuts_changed || was_suspended {
-            let _ = shortcuts::reload_shortcuts(&app, &prev_shortcuts);
+            let _ = shortcuts::reload_shortcuts(app, &prev_shortcuts);
         }
         return Err(err);
     }
@@ -87,19 +100,19 @@ pub fn save_config(
         *guard = config;
     }
 
-    apply_window_theme(&app, &next_theme);
+    apply_window_theme(app, &next_theme);
     mouse_hook::set_mouse_hook_enabled(app.clone(), hook_enabled);
-    tray::sync_selection_menu_label(&app, hook_enabled);
+    tray::sync_selection_menu_label(app, hook_enabled);
     // Destroy every floating window that is not the active mode so a stale
     // badge/radial/toolbar never lingers after a mode switch.
     if active_mode != Some(SelectionMode::Badge) {
-        destroy_trigger_window(&app);
+        destroy_trigger_window(app);
     }
     if active_mode != Some(SelectionMode::Radial) {
-        destroy_radial_window(&app);
+        destroy_radial_window(app);
     }
     if active_mode != Some(SelectionMode::Toolbar) {
-        destroy_toolbar_window(&app);
+        destroy_toolbar_window(app);
     }
     if !prev_clip_watch && next_clip_watch {
         state.clipboard_watch_notify.notify_one();

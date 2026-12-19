@@ -185,6 +185,32 @@ pub struct AppConfig {
     pub launch_at_startup: bool,
     pub shortcuts: ShortcutConfig,
     pub providers: Vec<ProviderConfig>,
+    /// GitHub config sync: `owner/repo` of the user's *private* repo
+    /// holding the encrypted config envelope. Empty = sync not set up.
+    #[serde(default)]
+    pub sync_repo: String,
+    /// Fine-grained PAT for that repo only. DPAPI-encrypted on disk,
+    /// stripped before IPC (see `has_sync_token`), never uploaded.
+    #[serde(default)]
+    pub sync_token: String,
+    #[serde(default)]
+    pub has_sync_token: bool,
+    /// Pull the remote config once at startup. Only takes effect when
+    /// the encryption password is also remembered (see below).
+    #[serde(default)]
+    pub sync_auto_pull: bool,
+    /// Opt-in: remember the sync encryption password (DPAPI on disk)
+    /// so startup auto-pull can decrypt. Off by default; the password
+    /// is otherwise only held in memory for one manual sync.
+    #[serde(default)]
+    pub sync_remember_password: bool,
+    #[serde(default)]
+    pub sync_password: String,
+    #[serde(default)]
+    pub has_sync_password: bool,
+    /// Epoch milliseconds of the last successful upload/download.
+    #[serde(default)]
+    pub sync_last_at: Option<i64>,
 }
 
 impl AppConfig {
@@ -245,6 +271,14 @@ impl Default for AppConfig {
             clipboard_watch: false,
             auto_hide_on_blur: true,
             launch_at_startup: false,
+            sync_repo: String::new(),
+            sync_token: String::new(),
+            has_sync_token: false,
+            sync_auto_pull: false,
+            sync_remember_password: false,
+            sync_password: String::new(),
+            has_sync_password: false,
+            sync_last_at: None,
             shortcuts: ShortcutConfig {
                 screenshot: "Alt+Q".into(),
                 selection: "Alt+D".into(),
@@ -300,6 +334,10 @@ pub fn sanitize_for_frontend(cfg: &AppConfig) -> AppConfig {
     let mut out = cfg.clone();
     out.has_ocr_remote_key = !out.ocr_remote_key.trim().is_empty();
     out.ocr_remote_key.clear();
+    out.has_sync_token = !out.sync_token.trim().is_empty();
+    out.sync_token.clear();
+    out.has_sync_password = !out.sync_password.trim().is_empty();
+    out.sync_password.clear();
     for p in &mut out.providers {
         p.has_api_key = !p.api_key.trim().is_empty();
         p.api_key.clear();
@@ -349,6 +387,21 @@ pub fn diagnostics_summary(cfg: &AppConfig) -> String {
         logging::endpoint_host(&cfg.ocr_remote_url),
         !cfg.ocr_remote_key.trim().is_empty()
     ));
+    out.push_str(&format!(
+        "sync_repo: {}  has_sync_token: {}  sync_auto_pull: {}  sync_remember_password: {}  has_sync_password: {}  sync_last_at: {}\n",
+        if cfg.sync_repo.trim().is_empty() {
+            "(未配置)".to_string()
+        } else {
+            logging::scrub_value(cfg.sync_repo.trim())
+        },
+        !cfg.sync_token.trim().is_empty(),
+        cfg.sync_auto_pull,
+        cfg.sync_remember_password,
+        !cfg.sync_password.trim().is_empty(),
+        cfg.sync_last_at
+            .map(|ms| ms.to_string())
+            .unwrap_or_else(|| "never".into())
+    ));
     out.push_str("providers:\n");
     for p in &cfg.providers {
         out.push_str(&format!(
@@ -372,6 +425,21 @@ pub fn merge_secrets_from_stored(incoming: &mut AppConfig, stored: &AppConfig) {
     }
     incoming.has_ocr_remote_key = !incoming.ocr_remote_key.trim().is_empty();
 
+    if incoming.sync_token.trim().is_empty() && incoming.has_sync_token {
+        incoming.sync_token = stored.sync_token.clone();
+    }
+    incoming.has_sync_token = !incoming.sync_token.trim().is_empty();
+
+    if !incoming.sync_remember_password {
+        // Turning "remember password" off must forget the saved
+        // password immediately, even if the frontend still reports
+        // has_sync_password=true from before the toggle.
+        incoming.sync_password.clear();
+    } else if incoming.sync_password.trim().is_empty() && incoming.has_sync_password {
+        incoming.sync_password = stored.sync_password.clone();
+    }
+    incoming.has_sync_password = !incoming.sync_password.trim().is_empty();
+
     for p in &mut incoming.providers {
         if p.api_key.trim().is_empty() && p.has_api_key {
             if let Some(prev) = stored.providers.iter().find(|s| s.id == p.id) {
@@ -380,6 +448,46 @@ pub fn merge_secrets_from_stored(incoming: &mut AppConfig, stored: &AppConfig) {
         }
         p.has_api_key = !p.api_key.trim().is_empty();
     }
+}
+
+/// Decrypts one DPAPI-protected field in place. On failure the raw
+/// ciphertext is stashed in `map` under `key` (and the field cleared)
+/// so a later save restores it verbatim instead of wiping the stored
+/// credential — e.g. after the config file was copied from another PC.
+fn decrypt_preserving(map: &mut HashMap<String, String>, key: &str, field: &mut String) {
+    if field.is_empty() {
+        return;
+    }
+    match security::decrypt_secret(field) {
+        Ok(plain) => *field = plain,
+        Err(_) => {
+            map.insert(key.to_string(), field.clone());
+            field.clear();
+        }
+    }
+}
+
+/// Encrypts one secret field in place for disk. An empty field is
+/// refilled from the preserved-ciphertext `map` when available; a
+/// non-empty field is DPAPI-encrypted and drops any preserved entry.
+fn encrypt_preserving(
+    map: &mut Option<&mut HashMap<String, String>>,
+    key: &str,
+    field: &mut String,
+) -> Result<(), String> {
+    if field.is_empty() {
+        if let Some(map) = map.as_deref() {
+            if let Some(preserved) = map.get(key) {
+                *field = preserved.clone();
+            }
+        }
+    } else {
+        *field = security::encrypt_secret(field)?;
+        if let Some(map) = map.as_deref_mut() {
+            map.remove(key);
+        }
+    }
+    Ok(())
 }
 
 fn config_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -411,37 +519,30 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
         }
     };
 
-    // Decrypt DPAPI-protected API keys in memory; preserve raw ciphertext if decryption fails
+    // Decrypt DPAPI-protected secrets in memory; preserve raw ciphertext if decryption fails
     let undecryptable = UNDECRYPTABLE_KEYS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut map) = undecryptable.lock() {
         map.clear();
         for p in &mut cfg.providers {
-            if !p.api_key.is_empty() {
-                match security::decrypt_secret(&p.api_key) {
-                    Ok(plain) => p.api_key = plain,
-                    Err(_) => {
-                        map.insert(p.id.clone(), p.api_key.clone());
-                        p.api_key.clear();
-                    }
-                }
-            }
+            let id = p.id.clone();
+            decrypt_preserving(&mut map, &id, &mut p.api_key);
         }
-        if !cfg.ocr_remote_key.is_empty() {
-            match security::decrypt_secret(&cfg.ocr_remote_key) {
-                Ok(plain) => cfg.ocr_remote_key = plain,
-                Err(_) => {
-                    map.insert("__ocr_remote_key__".into(), cfg.ocr_remote_key.clone());
-                    cfg.ocr_remote_key.clear();
-                }
-            }
-        }
+        decrypt_preserving(&mut map, "__ocr_remote_key__", &mut cfg.ocr_remote_key);
+        decrypt_preserving(&mut map, "__sync_token__", &mut cfg.sync_token);
+        decrypt_preserving(&mut map, "__sync_password__", &mut cfg.sync_password);
     }
 
-    if !cfg.providers.iter().any(|p| p.kind == ProviderKind::LocalHunyuan) {
+    if !cfg
+        .providers
+        .iter()
+        .any(|p| p.kind == ProviderKind::LocalHunyuan)
+    {
         cfg.providers.insert(0, default_hunyuan_provider());
     }
 
     cfg.has_ocr_remote_key = !cfg.ocr_remote_key.trim().is_empty();
+    cfg.has_sync_token = !cfg.sync_token.trim().is_empty();
+    cfg.has_sync_password = !cfg.sync_password.trim().is_empty();
     for p in &mut cfg.providers {
         p.has_api_key = !p.api_key.trim().is_empty();
     }
@@ -457,38 +558,24 @@ pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
 
     let path = config_file_path(app)?;
 
-    // Encrypt API keys via Windows DPAPI before writing to disk; fail fast instead of writing plaintext
+    // Encrypt secrets via Windows DPAPI before writing to disk; fail fast instead of writing plaintext
     let mut persisted = config.clone();
     let undecryptable = UNDECRYPTABLE_KEYS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut map) = undecryptable.lock() {
-        for p in &mut persisted.providers {
-            if p.api_key.is_empty() {
-                if let Some(preserved) = map.get(&p.id) {
-                    p.api_key = preserved.clone();
-                }
-            } else {
-                p.api_key = security::encrypt_secret(&p.api_key)?;
-                map.remove(&p.id);
-            }
-        }
-        if persisted.ocr_remote_key.is_empty() {
-            if let Some(preserved) = map.get("__ocr_remote_key__") {
-                persisted.ocr_remote_key = preserved.clone();
-            }
-        } else {
-            persisted.ocr_remote_key = security::encrypt_secret(&persisted.ocr_remote_key)?;
-            map.remove("__ocr_remote_key__");
-        }
-    } else {
-        for p in &mut persisted.providers {
-            if !p.api_key.is_empty() {
-                p.api_key = security::encrypt_secret(&p.api_key)?;
-            }
-        }
-        if !persisted.ocr_remote_key.is_empty() {
-            persisted.ocr_remote_key = security::encrypt_secret(&persisted.ocr_remote_key)?;
-        }
+    // A poisoned lock only loses the undecryptable-ciphertext
+    // preservation map; encryption itself must still happen.
+    let mut map_guard = undecryptable.lock().ok();
+    let mut map = map_guard.as_deref_mut();
+    for p in &mut persisted.providers {
+        let id = p.id.clone();
+        encrypt_preserving(&mut map, &id, &mut p.api_key)?;
     }
+    encrypt_preserving(
+        &mut map,
+        "__ocr_remote_key__",
+        &mut persisted.ocr_remote_key,
+    )?;
+    encrypt_preserving(&mut map, "__sync_token__", &mut persisted.sync_token)?;
+    encrypt_preserving(&mut map, "__sync_password__", &mut persisted.sync_password)?;
 
     let raw = serde_json::to_string_pretty(&persisted)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
@@ -517,6 +604,10 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.ocr_remote_key = "ocr-secret".into();
         cfg.providers[1].api_key = "sk-test-123".into();
+        cfg.sync_repo = "someone/snaptrans-config".into();
+        cfg.sync_token = "github_pat_secret-token".into();
+        cfg.sync_remember_password = true;
+        cfg.sync_password = "sync-encryption-password".into();
         cfg
     }
 
@@ -527,6 +618,12 @@ mod tests {
         assert!(out.has_ocr_remote_key);
         assert!(out.providers[1].api_key.is_empty());
         assert!(out.providers[1].has_api_key);
+        // Sync PAT + remembered password are stripped the same way.
+        assert!(out.sync_token.is_empty());
+        assert!(out.has_sync_token);
+        assert!(out.sync_password.is_empty());
+        assert!(out.has_sync_password);
+        assert_eq!(out.sync_repo, "someone/snaptrans-config");
         // Providers without a key report has_api_key = false.
         assert!(!out.providers[0].has_api_key);
     }
@@ -553,11 +650,19 @@ mod tests {
         );
         assert!(summary.contains("has_api_key: true"), "{summary}");
         assert!(summary.contains("has_ocr_remote_key: true"), "{summary}");
+        assert!(summary.contains("has_sync_token: true"), "{summary}");
+        assert!(summary.contains("has_sync_password: true"), "{summary}");
+        assert!(
+            summary.contains("sync_repo: someone/snaptrans-config"),
+            "{summary}"
+        );
         assert!(summary.contains("model: gpt-4o-mini"), "{summary}");
         // …secrets and private content are not.
         for leaked in [
             "sk-test-123",
             "ocr-secret",
+            "github_pat_secret-token",
+            "sync-encryption-password",
             "user:pass",
             "key=secret",
             "my private prompt",
@@ -576,6 +681,32 @@ mod tests {
         assert_eq!(incoming.providers[1].api_key, "sk-test-123");
         assert!(incoming.has_ocr_remote_key);
         assert!(incoming.providers[1].has_api_key);
+        assert_eq!(incoming.sync_token, "github_pat_secret-token");
+        assert!(incoming.has_sync_token);
+        assert_eq!(incoming.sync_password, "sync-encryption-password");
+        assert!(incoming.has_sync_password);
+    }
+
+    #[test]
+    fn merge_forgets_sync_password_when_remember_turned_off() {
+        let stored = cfg_with_secrets();
+        let mut incoming = sanitize_for_frontend(&stored);
+        incoming.sync_remember_password = false;
+        merge_secrets_from_stored(&mut incoming, &stored);
+        assert!(incoming.sync_password.is_empty());
+        assert!(!incoming.has_sync_password);
+        // The PAT is unaffected by the remember-password toggle.
+        assert_eq!(incoming.sync_token, "github_pat_secret-token");
+    }
+
+    #[test]
+    fn merge_clears_sync_token_when_removed() {
+        let stored = cfg_with_secrets();
+        let mut incoming = sanitize_for_frontend(&stored);
+        incoming.has_sync_token = false;
+        merge_secrets_from_stored(&mut incoming, &stored);
+        assert!(incoming.sync_token.is_empty());
+        assert!(!incoming.has_sync_token);
     }
 
     #[test]
@@ -617,6 +748,14 @@ mod tests {
         }"#;
         let cfg: AppConfig = serde_json::from_str(json).unwrap();
         assert!(cfg.mouse_selection_translate);
+        // Sync fields default to "not set up" for pre-sync configs.
+        assert!(cfg.sync_repo.is_empty());
+        assert!(cfg.sync_token.is_empty());
+        assert!(!cfg.has_sync_token);
+        assert!(!cfg.sync_auto_pull);
+        assert!(!cfg.sync_remember_password);
+        assert!(cfg.sync_password.is_empty());
+        assert_eq!(cfg.sync_last_at, None);
         assert_eq!(cfg.ocr_remote_url, default_ocr_remote_url());
         assert_eq!(cfg.selection_mode, SelectionMode::Toolbar);
         assert!(cfg.show_explain && cfg.show_polish && cfg.show_summarize && cfg.show_speak);

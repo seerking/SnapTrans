@@ -330,6 +330,17 @@ export const useAppStore = create<AppState>((set, get) => {
             (next.ocrRemoteKey ?? "").trim() || next.hasOcrRemoteKey
           ),
           ocrRemoteKey: "",
+          // Sync PAT / remembered password follow the same rule:
+          // keep only the has_* flag in the frontend store.
+          hasSyncToken: Boolean(
+            (next.syncToken ?? "").trim() || next.hasSyncToken
+          ),
+          syncToken: "",
+          hasSyncPassword: Boolean(
+            next.syncRememberPassword &&
+              ((next.syncPassword ?? "").trim() || next.hasSyncPassword)
+          ),
+          syncPassword: "",
         };
         set({ config: sanitized });
       } catch (err) {

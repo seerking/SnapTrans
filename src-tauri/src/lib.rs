@@ -16,6 +16,7 @@ mod perf;
 mod providers;
 mod security;
 mod shortcuts;
+mod sync_crypto;
 mod tray;
 mod updater;
 
@@ -228,6 +229,9 @@ pub fn run() {
             capture::uia::warm_up();
             spawn_clipboard_watcher(app.handle().clone());
             spawn_idle_watchdog(app.handle().clone());
+            // Opt-in GitHub config auto-pull (no-op unless enabled
+            // with a remembered password); failures only log.
+            commands::spawn_sync_auto_pull(app.handle().clone());
             mouse_hook::start_mouse_selection_hook(app.handle().clone(), initial_hook_enabled);
 
             // Show main window immediately unless launched with `--silent` (Windows autostart)
@@ -304,6 +308,9 @@ pub fn run() {
             commands::delete_rapid_ocr,
             commands::test_remote_ocr,
             commands::export_diagnostics,
+            commands::sync_upload,
+            commands::sync_download,
+            commands::sync_status,
             perf::record_perf_sample,
             commands::ocr_image_base64,
         ])
