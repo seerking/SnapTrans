@@ -452,3 +452,11 @@ export async function subscribeOcrExtracted(
     handler(event.payload);
   });
 }
+
+/** Exports a secret-free diagnostics report; resolves to the saved file path. */
+export async function exportDiagnostics(): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持导出诊断报告");
+  }
+  return invoke<string>("export_diagnostics");
+}

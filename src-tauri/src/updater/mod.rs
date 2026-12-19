@@ -6,6 +6,7 @@ use tauri_plugin_updater::UpdaterExt;
 use crate::commands::AppState;
 use crate::download::{AtomicProgress, DownloadGuard};
 use crate::error::{AppError, AppResult};
+use crate::logging;
 
 static UPDATE_DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -32,6 +33,28 @@ pub struct UpdateProgressEvent {
 }
 
 pub async fn check_for_update(app: &AppHandle) -> AppResult<UpdateInfo> {
+    let started = std::time::Instant::now();
+    let result = check_for_update_inner(app).await;
+    let elapsed_ms = started.elapsed().as_millis().to_string();
+    match &result {
+        Ok(info) => logging::info(
+            "updater.check_done",
+            &[
+                ("has_update", if info.has_update { "true" } else { "false" }),
+                ("latest_version", info.latest_version.as_str()),
+                ("elapsed_ms", elapsed_ms.as_str()),
+            ],
+        ),
+        Err(err) => logging::log_app_error(
+            "updater.check_failed",
+            err,
+            &[("elapsed_ms", elapsed_ms.as_str())],
+        ),
+    }
+    result
+}
+
+async fn check_for_update_inner(app: &AppHandle) -> AppResult<UpdateInfo> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
 
     let updater = app
@@ -104,6 +127,30 @@ fn emit_update_error(app: &AppHandle) {
 }
 
 pub async fn download_and_install(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+) -> AppResult<()> {
+    // Asset name only; the download URL itself is not logged.
+    logging::info("updater.install_start", &[("file", asset_name.as_str())]);
+    let started = std::time::Instant::now();
+    let result = download_and_install_inner(app, download_url, asset_name).await;
+    let elapsed_ms = started.elapsed().as_millis().to_string();
+    match &result {
+        Ok(()) => logging::info(
+            "updater.install_done",
+            &[("elapsed_ms", elapsed_ms.as_str())],
+        ),
+        Err(err) => logging::log_app_error(
+            "updater.install_failed",
+            err,
+            &[("elapsed_ms", elapsed_ms.as_str())],
+        ),
+    }
+    result
+}
+
+async fn download_and_install_inner(
     app: AppHandle,
     _download_url: String,
     _asset_name: String,

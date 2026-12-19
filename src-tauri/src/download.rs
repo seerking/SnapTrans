@@ -23,6 +23,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 
 use crate::assets::{verify_pinned_file, PinnedAsset};
 use crate::error::{AppError, AppResult};
+use crate::logging;
 
 /// Single-flight guard: acquiring fails while another download holds the
 /// flag; dropping the guard (including on early return/panic unwind) clears
@@ -152,6 +153,48 @@ fn part_paths(dest_path: &Path) -> (PathBuf, PathBuf) {
 /// only when the completion percent changes (or the download completes), so
 /// callers can emit their own progress event shape without flooding IPC.
 pub async fn download_with_resume(
+    client: &Client,
+    spec: DownloadSpec<'_>,
+    on_progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> AppResult<()> {
+    // Host + file name only: full URLs can carry mirror tokens, and
+    // destination paths contain the Windows user name.
+    let host = logging::endpoint_host(spec.url);
+    let file = spec
+        .dest_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let started = std::time::Instant::now();
+    logging::info(
+        "download.start",
+        &[("host", host.as_str()), ("file", file.as_str())],
+    );
+    let result = download_with_resume_inner(client, spec, on_progress).await;
+    let elapsed_ms = started.elapsed().as_millis().to_string();
+    match &result {
+        Ok(()) => logging::info(
+            "download.done",
+            &[
+                ("host", host.as_str()),
+                ("file", file.as_str()),
+                ("elapsed_ms", elapsed_ms.as_str()),
+            ],
+        ),
+        Err(err) => logging::log_app_error(
+            "download.failed",
+            err,
+            &[
+                ("host", host.as_str()),
+                ("file", file.as_str()),
+                ("elapsed_ms", elapsed_ms.as_str()),
+            ],
+        ),
+    }
+    result
+}
+
+async fn download_with_resume_inner(
     client: &Client,
     spec: DownloadSpec<'_>,
     on_progress: &mut (dyn FnMut(u64, u64) + Send),

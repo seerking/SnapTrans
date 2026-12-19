@@ -5,6 +5,7 @@ mod config;
 mod download;
 mod error;
 mod local_llm;
+mod logging;
 mod mouse_hook;
 mod native_overlay;
 mod native_radial;
@@ -136,8 +137,14 @@ fn spawn_idle_watchdog(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Best-effort early init so a panic during builder/setup is still
+    // logged; setup re-inits with Tauri's authoritative app-data path.
+    if let Some(dir) = logging::default_log_dir() {
+        logging::init(dir);
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            logging::info("app.second_instance", &[]);
             if args.iter().any(|a| a == "--silent") {
                 return;
             }
@@ -150,6 +157,19 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                logging::init(data_dir.join("logs"));
+            }
+            let silent_boot = std::env::args().any(|a| a == "--silent");
+            logging::info(
+                "app.start",
+                &[
+                    ("version", env!("CARGO_PKG_VERSION")),
+                    ("os", std::env::consts::OS),
+                    ("arch", std::env::consts::ARCH),
+                    ("silent", if silent_boot { "true" } else { "false" }),
+                ],
+            );
             let loaded = config::load_config(app.handle());
             let initial_shortcuts = loaded.shortcuts.clone();
             let initial_theme = loaded.theme_mode.clone();
@@ -202,7 +222,6 @@ pub fn run() {
             mouse_hook::start_mouse_selection_hook(app.handle().clone(), initial_hook_enabled);
 
             // Show main window immediately unless launched with `--silent` (Windows autostart)
-            let silent_boot = std::env::args().any(|a| a == "--silent");
             if !silent_boot {
                 commands::show_main_window(app.handle());
             }
@@ -274,6 +293,7 @@ pub fn run() {
             commands::stop_rapid_ocr,
             commands::delete_rapid_ocr,
             commands::test_remote_ocr,
+            commands::export_diagnostics,
             commands::ocr_image_base64,
         ])
         .build(tauri::generate_context!())
@@ -281,6 +301,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            logging::info("app.exit", &[]);
             mouse_hook::set_mouse_hook_enabled(app_handle.clone(), false);
             shortcuts::unregister_all_shortcuts(app_handle);
             commands::destroy_trigger_window(app_handle);

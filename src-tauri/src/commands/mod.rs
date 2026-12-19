@@ -1,5 +1,6 @@
 mod clipboard;
 mod config_cmd;
+mod diagnostics;
 mod engines;
 mod floating;
 mod ocr_cmd;
@@ -14,6 +15,7 @@ mod window;
 // `__tauri_command_name_*` macros that the handler macro expands to.
 pub use clipboard::*;
 pub use config_cmd::*;
+pub use diagnostics::*;
 pub use engines::*;
 pub use floating::*;
 pub use ocr_cmd::*;

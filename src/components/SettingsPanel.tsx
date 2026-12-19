@@ -5,6 +5,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileDown,
   Loader2,
   PlugZap,
   Plus,
@@ -19,7 +20,7 @@ import type {
   ProviderKind,
   SelectionMode,
 } from "../types/translator";
-import { testProviderConnection } from "../services/tauri";
+import { exportDiagnostics, testProviderConnection } from "../services/tauri";
 import { formatMb, formatIpcError } from "../utils/format";
 import { ShortcutRecorder } from "./ShortcutRecorder";
 import { LocalHunyuanCard } from "./LocalHunyuanCard";
@@ -114,6 +115,24 @@ export function SettingsPanel() {
     ok: boolean;
     message: string;
   } | null>(null);
+  const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
+  const [diagnosticsResult, setDiagnosticsResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  const handleExportDiagnostics = async () => {
+    setExportingDiagnostics(true);
+    setDiagnosticsResult(null);
+    try {
+      const path = await exportDiagnostics();
+      setDiagnosticsResult({ ok: true, message: `已保存到：${path}` });
+    } catch (err) {
+      setDiagnosticsResult({ ok: false, message: formatIpcError(err) });
+    } finally {
+      setExportingDiagnostics(false);
+    }
+  };
 
   const savedTimerRef = useRef<number | null>(null);
 
@@ -380,6 +399,49 @@ export function SettingsPanel() {
                     {updateInfo.releaseNotes}
                   </pre>
                 )}
+              </div>
+            )}
+          </section>
+
+          <section className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-semibold text-slate-700 dark:text-slate-200">
+                  诊断与日志
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  本地日志仅记录事件、错误码与耗时，不含原文、译文、截图或 API Key
+                </p>
+              </div>
+
+              <button
+                type="button"
+                disabled={exportingDiagnostics}
+                onClick={() => void handleExportDiagnostics()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                {exportingDiagnostics ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileDown className="h-3.5 w-3.5" />
+                )}
+                导出诊断报告
+              </button>
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+              报告为文本文件，保存到下载目录，包含版本、系统、引擎状态、脱敏配置摘要与最近日志；反馈问题时可附上该文件。
+            </p>
+
+            {diagnosticsResult && (
+              <div
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] break-all ${
+                  diagnosticsResult.ok
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                    : "border-rose-200 bg-rose-50 text-rose-600 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                }`}
+              >
+                {diagnosticsResult.message}
               </div>
             )}
           </section>
