@@ -1,6 +1,6 @@
 [package]
 name = "yida"
-version = "0.8.3"
+version = "0.9.0"
 description = "Yida (译达) - Lightweight Windows screenshot OCR & LLM desktop translator"
 authors = ["seerking"]
 edition = "2021"
