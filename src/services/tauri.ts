@@ -112,8 +112,8 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
       hasUpdate: false,
-      currentVersion: "0.8.2",
-      latestVersion: "0.8.2",
+      currentVersion: "0.8.3",
+      latestVersion: "0.8.3",
       releaseNotes: "当前为浏览器预览模式",
       releaseUrl: "https://github.com/seerking/SnapTrans/releases",
     };
@@ -519,6 +519,9 @@ export async function githubLoginStart(): Promise<DeviceLoginStart> {
 }
 
 export async function githubLoginPoll(): Promise<DeviceLoginPoll> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持 GitHub 登录");
+  }
   return invoke<DeviceLoginPoll>("github_login_poll");
 }
 
@@ -529,6 +532,9 @@ export async function githubLoginCancel(): Promise<void> {
 }
 
 export async function githubLogout(): Promise<AppConfig> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持 GitHub 登录");
+  }
   return invoke<AppConfig>("github_logout");
 }
 

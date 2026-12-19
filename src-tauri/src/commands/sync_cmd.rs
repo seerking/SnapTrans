@@ -24,7 +24,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use super::config_cmd::apply_config;
 use super::AppState;
@@ -337,14 +337,12 @@ async fn do_upload(app: &AppHandle, state: &AppState, password: &str) -> AppResu
     let cfg = snapshot_config(state)?;
     let settings = sync_settings(&cfg)?;
     let last_at = now_epoch_ms();
-    let mut plaintext = build_upload_plaintext(&cfg, last_at)?;
+    let plaintext = Zeroizing::new(build_upload_plaintext(&cfg, last_at)?);
 
     // Argon2id is deliberately slow; keep it off the async workers.
-    let password_owned = password.to_string();
+    let password_owned = Zeroizing::new(password.to_string());
     let envelope = tauri::async_runtime::spawn_blocking(move || {
-        let result = sync_crypto::encrypt_config(&plaintext, &password_owned);
-        plaintext.zeroize();
-        result
+        sync_crypto::encrypt_config(&plaintext, &password_owned)
     })
     .await
     .map_err(|e| AppError::internal(format!("加密任务异常：{e}")))?
@@ -425,18 +423,20 @@ async fn do_download(app: &AppHandle, state: &AppState, password: &str) -> AppRe
     let envelope = String::from_utf8(envelope_bytes)
         .map_err(|_| AppError::config("远端同步文件不是有效的文本，已取消下载"))?;
 
-    let password_owned = password.to_string();
-    let mut plaintext = tauri::async_runtime::spawn_blocking(move || {
-        sync_crypto::decrypt_config(&envelope, &password_owned)
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("解密任务异常：{e}")))?
-    .map_err(map_crypto_error)?;
+    let password_owned = Zeroizing::new(password.to_string());
+    let plaintext = Zeroizing::new(
+        tauri::async_runtime::spawn_blocking(move || {
+            sync_crypto::decrypt_config(&envelope, &password_owned)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("解密任务异常：{e}")))?
+        .map_err(map_crypto_error)?,
+    );
 
     let downloaded: AppConfig = serde_json::from_slice(&plaintext).map_err(|_| {
         AppError::config("解密后的内容不是有效的 SnapTrans 配置，已取消下载以免覆盖本机配置")
     })?;
-    plaintext.zeroize();
+    drop(plaintext);
 
     // Re-read local config: sync settings may have changed in flight,
     // and the merge must preserve the *current* local values.
@@ -458,8 +458,11 @@ pub async fn sync_upload(
     password: String,
 ) -> AppResult<AppConfig> {
     let result = do_upload(&app, &state, &password).await;
-    if let Err(err) = &result {
-        logging::log_app_error("sync.upload_failed", err, &[]);
+    match &result {
+        Ok(cfg) => {
+            let _ = app.emit("config:updated", cfg.clone());
+        }
+        Err(err) => logging::log_app_error("sync.upload_failed", err, &[]),
     }
     result
 }
@@ -907,6 +910,9 @@ pub async fn github_login_poll(
     let repo_slug = ensure_sync_repo(&token, &login).await?;
 
     let mut current = snapshot_config(&state)?;
+    if current.sync_repo != repo_slug {
+        current.sync_last_at = None;
+    }
     current.sync_token = token;
     current.has_sync_token = true;
     current.sync_repo = repo_slug.clone();

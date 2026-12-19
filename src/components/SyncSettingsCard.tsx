@@ -70,6 +70,7 @@ export function SyncSettingsCard() {
 
   const [loginCode, setLoginCode] = useState<string | null>(null);
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollGenRef = useRef(0);
 
   useEffect(() => {
     setRepoDraft(syncRepo);
@@ -77,21 +78,26 @@ export function SyncSettingsCard() {
 
   useEffect(
     () => () => {
+      pollGenRef.current += 1;
       if (pollTimer.current) clearTimeout(pollTimer.current);
+      pollTimer.current = null;
     },
     []
   );
 
   const stopPolling = () => {
+    pollGenRef.current += 1;
     if (pollTimer.current) clearTimeout(pollTimer.current);
     pollTimer.current = null;
     setLoginCode(null);
   };
 
-  const pollLogin = (intervalSec: number) => {
+  const pollLogin = (intervalSec: number, gen: number) => {
     pollTimer.current = setTimeout(async () => {
+      if (pollGenRef.current !== gen) return;
       try {
         const res = await githubLoginPoll();
+        if (pollGenRef.current !== gen) return;
         if (res.status === "authorized") {
           stopPolling();
           if (res.config) syncConfig(res.config);
@@ -100,9 +106,10 @@ export function SyncSettingsCard() {
             message: `已登录 GitHub（${res.login ?? ""}），同步仓库 ${res.repo ?? ""} 已就绪。设好加密密码后点上传/下载即可。`,
           });
         } else {
-          pollLogin(res.interval ?? intervalSec);
+          pollLogin(res.interval ?? intervalSec, gen);
         }
       } catch (err) {
+        if (pollGenRef.current !== gen) return;
         stopPolling();
         setResult({ ok: false, message: formatIpcError(err) });
       }
@@ -110,12 +117,16 @@ export function SyncSettingsCard() {
   };
 
   const handleGithubLogin = async () => {
+    stopPolling();
     setResult(null);
+    const gen = pollGenRef.current;
     try {
       const start = await githubLoginStart();
+      if (pollGenRef.current !== gen) return;
       setLoginCode(start.userCode);
-      pollLogin(start.interval);
+      pollLogin(start.interval, gen);
     } catch (err) {
+      if (pollGenRef.current !== gen) return;
       setResult({ ok: false, message: formatIpcError(err) });
     }
   };
@@ -141,9 +152,11 @@ export function SyncSettingsCard() {
 
   /** Persists repo/token drafts so upload/download use what's on screen. */
   const saveDrafts = async () => {
+    const repo = repoDraft.trim();
     const token = tokenDraft.trim();
+    if (repo === syncRepo && !token) return;
     await updateConfig({
-      syncRepo: repoDraft.trim(),
+      syncRepo: repo,
       syncToken: token,
       hasSyncToken: Boolean(token) || hasSyncToken,
       ...(token ? { syncAuthMethod: "pat", syncGithubLogin: "", syncGithubAvatar: "" } : {}),
@@ -171,7 +184,13 @@ export function SyncSettingsCard() {
     setResult(null);
     try {
       setTokenDraft("");
-      await updateConfig({ syncToken: "", hasSyncToken: false });
+      await updateConfig({
+        syncToken: "",
+        hasSyncToken: false,
+        syncAuthMethod: "",
+        syncGithubLogin: "",
+        syncGithubAvatar: "",
+      });
       setResult({ ok: true, message: "已清除本机保存的 GitHub Token" });
     } catch (err) {
       setResult({ ok: false, message: formatIpcError(err) });

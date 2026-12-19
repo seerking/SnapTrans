@@ -1,5 +1,14 @@
 # 更新日志
 
+## v0.8.3（2026-12-19）
+
+- 修复配置同步 GitHub Device Flow 登录轮询在取消或关闭设置页后未终止的竞态/泄漏问题。
+- 修复在高级选项中点击「清除 Token」后仍显示「已登录 GitHub」的状态不一致问题。
+- 上传/下载前仅在仓库名或 Token 有变更时才写盘保存，避免冗余配置落盘。
+- 同步加解密明文与密码改用 `Zeroizing` 自动擦除，避免异常提前返回时跳过清理。
+- 上传成功后广播 `config:updated` 事件，切换不同同步仓库时重置 `sync_last_at`。
+- 为 `githubLoginPoll` / `githubLogout` 补齐 `isTauriRuntime()` 守卫。
+
 ## v0.8.2（2026-12-19）
 
 - 配置同步支持 GitHub 账号登录（Device Flow）：点「用 GitHub 登录」在浏览器
