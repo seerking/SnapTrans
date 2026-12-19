@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
+use crate::logging;
 use crate::security;
 
 fn default_true() -> bool {
@@ -256,6 +257,59 @@ pub fn sanitize_for_frontend(cfg: &AppConfig) -> AppConfig {
     out
 }
 
+/// Human-readable, secret-free configuration summary for the
+/// diagnostics export. Provider name/model and endpoint **host** are
+/// included (they are what support needs to reproduce a setup); API
+/// keys appear only as `has_api_key` booleans, system prompts and
+/// excluded-app names are omitted entirely.
+pub fn diagnostics_summary(cfg: &AppConfig) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("active_provider_id: {}\n", cfg.active_provider_id));
+    out.push_str(&format!(
+        "source_lang: {}  target_lang: {}\n",
+        cfg.source_lang, cfg.target_lang
+    ));
+    out.push_str(&format!(
+        "selection_mode: {:?}  screenshot_mode: {:?}  theme_mode: {:?}\n",
+        cfg.selection_mode, cfg.screenshot_mode, cfg.theme_mode
+    ));
+    out.push_str(&format!(
+        "mouse_selection_translate: {}  clipboard_watch: {}  auto_hide_on_blur: {}  launch_at_startup: {}  auto_unwrap_lines: {}\n",
+        cfg.mouse_selection_translate,
+        cfg.clipboard_watch,
+        cfg.auto_hide_on_blur,
+        cfg.launch_at_startup,
+        cfg.auto_unwrap_lines
+    ));
+    out.push_str(&format!(
+        "shortcuts: screenshot={} selection={} toggle_window={}\n",
+        cfg.shortcuts.screenshot, cfg.shortcuts.selection, cfg.shortcuts.toggle_window
+    ));
+    out.push_str(&format!(
+        "excluded_apps_count: {}\n",
+        cfg.excluded_apps.len()
+    ));
+    out.push_str(&format!(
+        "ocr_engine: {:?}  ocr_remote_host: {}  has_ocr_remote_key: {}\n",
+        cfg.ocr_engine,
+        logging::endpoint_host(&cfg.ocr_remote_url),
+        !cfg.ocr_remote_key.trim().is_empty()
+    ));
+    out.push_str("providers:\n");
+    for p in &cfg.providers {
+        out.push_str(&format!(
+            "  - name: {}  kind: {:?}  enabled: {}  model: {}  endpoint_host: {}  has_api_key: {}\n",
+            logging::scrub_value(&p.name),
+            p.kind,
+            p.enabled,
+            logging::scrub_value(&p.model),
+            logging::endpoint_host(&p.base_url),
+            !p.api_key.trim().is_empty()
+        ));
+    }
+    out
+}
+
 /// Merges stored plaintext secrets into an incoming frontend `AppConfig` when the frontend left
 /// `api_key` / `ocr_remote_key` empty while keeping `has_api_key` / `has_ocr_remote_key` true.
 pub fn merge_secrets_from_stored(incoming: &mut AppConfig, stored: &AppConfig) {
@@ -429,6 +483,34 @@ mod tests {
         cfg.providers[1].api_key = "   ".into();
         let out = sanitize_for_frontend(&cfg);
         assert!(!out.providers[1].has_api_key);
+    }
+
+    #[test]
+    fn diagnostics_summary_never_contains_secrets() {
+        let mut cfg = cfg_with_secrets();
+        cfg.providers[1].base_url = "https://user:pass@api.example.com/v1?key=secret".into();
+        cfg.providers[1].system_prompt = Some("my private prompt".into());
+        cfg.excluded_apps = vec!["some-private-app.exe".into()];
+        let summary = diagnostics_summary(&cfg);
+        // Useful setup facts are present…
+        assert!(
+            summary.contains("endpoint_host: api.example.com"),
+            "{summary}"
+        );
+        assert!(summary.contains("has_api_key: true"), "{summary}");
+        assert!(summary.contains("has_ocr_remote_key: true"), "{summary}");
+        assert!(summary.contains("model: gpt-4o-mini"), "{summary}");
+        // …secrets and private content are not.
+        for leaked in [
+            "sk-test-123",
+            "ocr-secret",
+            "user:pass",
+            "key=secret",
+            "my private prompt",
+            "some-private-app.exe",
+        ] {
+            assert!(!summary.contains(leaked), "leaked {leaked} in {summary}");
+        }
     }
 
     #[test]

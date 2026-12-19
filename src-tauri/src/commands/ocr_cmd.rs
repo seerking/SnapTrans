@@ -7,6 +7,7 @@ use super::{AppState, ClipboardSuppressGuard};
 use crate::capture::{self, CapturedScreen, OcrRegion};
 use crate::config::OcrEngineKind;
 use crate::error::{AppError, AppResult};
+use crate::logging;
 use crate::ocr;
 
 pub async fn run_ocr_on_capture(
@@ -94,7 +95,11 @@ pub async fn run_ocr_on_capture(
                                 return Ok(String::new());
                             }
                             Err(rapid_err) => {
-                                eprintln!("RapidOCR failed, falling back to Windows OCR: {rapid_err}");
+                                // Error message stays out of the log; engine + fallback is enough.
+                                logging::warn(
+                                    "ocr.fallback",
+                                    &[("engine", "rapid_ocr"), ("fallback", "windows_ocr")],
+                                );
                                 // Seamless fallback to built-in Windows OCR if RapidOCR fails
                                 return ocr::recognize_windows_bgra8(&cropped, cw, ch).map_err(
                                     |win_err| format!("{rapid_err}；Windows OCR 兜底失败: {win_err}"),
@@ -175,6 +180,7 @@ pub async fn run_ocr_on_capture(
             Ok(text)
         }
         Err(err) => {
+            logging::warn("ocr.failed", &[("engine", "capture_ocr")]);
             let _ = app.emit("snaptrans:error", err.clone());
             Err(err)
         }
@@ -205,7 +211,11 @@ pub async fn ocr_image_base64(app: AppHandle, image_base64: String) -> AppResult
             Ok(text) if !text.trim().is_empty() => return Ok(text),
             Ok(_) => {}
             Err(err) => {
-                eprintln!("Remote OCR failed on image, falling back to local OCR: {err}");
+                logging::log_app_error(
+                    "ocr.fallback",
+                    &err,
+                    &[("engine", "remote_ocr"), ("fallback", "local_ocr")],
+                );
                 primary_err = Some(err);
             }
         }
@@ -228,7 +238,10 @@ pub async fn ocr_image_base64(app: AppHandle, image_base64: String) -> AppResult
                 Ok(text) if !text.trim().is_empty() => return Ok(text),
                 Ok(_) => {}
                 Err(err) => {
-                    eprintln!("RapidOCR failed on image, falling back to Windows OCR: {err}");
+                    logging::warn(
+                        "ocr.fallback",
+                        &[("engine", "rapid_ocr"), ("fallback", "windows_ocr")],
+                    );
                     rapid_err = Some(err);
                 }
             }

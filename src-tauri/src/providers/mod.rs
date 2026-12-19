@@ -12,6 +12,7 @@ pub use types::TranslateChunkEvent;
 use crate::commands::AppState;
 use crate::config::{ProviderConfig, ProviderKind, QuickAction};
 use crate::error::{AppError, AppResult};
+use crate::logging;
 use serde_json::{json, Value};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -25,6 +26,40 @@ use self::openai::{refine_openai_stream, translate_openai_stream};
 use self::prompts::{build_action_prompts, target_lang_en_name, target_lang_zh_name};
 use self::sse::consume_openai_sse;
 
+fn provider_kind_str(kind: &ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::OpenaiCompatible => "openai_compatible",
+        ProviderKind::Deepl => "deepl",
+        ProviderKind::LocalHunyuan => "local_hunyuan",
+    }
+}
+
+/// Provider request outcome logging. Only operation, provider kind,
+/// model, endpoint host, elapsed and error `code` are recorded —
+/// never the text being translated, the result, or the API key
+/// (error messages can embed provider response snippets, so they
+/// stay out of the log too).
+fn log_provider_result<T>(
+    operation: &str,
+    provider: &ProviderConfig,
+    started: std::time::Instant,
+    result: &AppResult<T>,
+) {
+    let elapsed_ms = started.elapsed().as_millis().to_string();
+    let host = logging::endpoint_host(&provider.base_url);
+    let fields: [(&str, &str); 5] = [
+        ("operation", operation),
+        ("kind", provider_kind_str(&provider.kind)),
+        ("model", provider.model.as_str()),
+        ("host", host.as_str()),
+        ("elapsed_ms", elapsed_ms.as_str()),
+    ];
+    match result {
+        Ok(_) => logging::info("provider.request_done", &fields),
+        Err(err) => logging::log_app_error("provider.request_failed", err, &fields),
+    }
+}
+
 pub async fn translate_stream(
     app: AppHandle,
     provider: ProviderConfig,
@@ -33,7 +68,9 @@ pub async fn translate_stream(
     source_lang: String,
     target_lang: String,
 ) {
+    let started = std::time::Instant::now();
     if let Err(err) = validate_provider_endpoint(&provider) {
+        log_provider_result::<()>("translate", &provider, started, &Err(err.clone()));
         emit_chunk(
             &app,
             TranslateChunkEvent {
@@ -73,6 +110,7 @@ pub async fn translate_stream(
         }
     };
 
+    log_provider_result("translate", &provider, started, &result);
     if let Err(err) = result {
         emit_chunk(
             &app,
@@ -95,7 +133,9 @@ pub async fn refine_stream(
     instruction: String,
     target_lang: String,
 ) {
+    let started = std::time::Instant::now();
     if let Err(err) = validate_provider_endpoint(&provider) {
+        log_provider_result::<()>("refine", &provider, started, &Err(err.clone()));
         emit_chunk(
             &app,
             TranslateChunkEvent {
@@ -138,6 +178,7 @@ pub async fn refine_stream(
         }
     };
 
+    log_provider_result("refine", &provider, started, &result);
     if let Err(err) = result {
         emit_chunk(
             &app,
@@ -159,7 +200,9 @@ pub async fn run_action_stream(
     action: QuickAction,
     target_lang: String,
 ) {
+    let started = std::time::Instant::now();
     if let Err(err) = validate_provider_endpoint(&provider) {
+        log_provider_result::<()>("action", &provider, started, &Err(err.clone()));
         emit_chunk(
             &app,
             TranslateChunkEvent {
@@ -269,6 +312,7 @@ pub async fn run_action_stream(
         }
     };
 
+    log_provider_result("action", &provider, started, &result);
     if let Err(err) = result {
         emit_chunk(
             &app,
@@ -285,6 +329,19 @@ pub async fn run_action_stream(
 /// Non-streaming translation helper for silent/background translation flows.
 #[allow(dead_code)]
 pub async fn translate_collect(
+    app: &AppHandle,
+    provider: &ProviderConfig,
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> AppResult<String> {
+    let started = std::time::Instant::now();
+    let result = translate_collect_inner(app, provider, text, source_lang, target_lang).await;
+    log_provider_result("translate_collect", provider, started, &result);
+    result
+}
+
+async fn translate_collect_inner(
     app: &AppHandle,
     provider: &ProviderConfig,
     text: &str,
@@ -488,6 +545,13 @@ pub async fn translate_collect(
 
 /// Quick connectivity & credential check for OpenAI-compatible and DeepL providers.
 pub async fn test_connection(provider: &ProviderConfig) -> AppResult<String> {
+    let started = std::time::Instant::now();
+    let result = test_connection_inner(provider).await;
+    log_provider_result("test_connection", provider, started, &result);
+    result
+}
+
+async fn test_connection_inner(provider: &ProviderConfig) -> AppResult<String> {
     validate_provider_endpoint(provider)?;
     let start = std::time::Instant::now();
 
