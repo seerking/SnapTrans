@@ -159,7 +159,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| {
+        .setup(move |app| {
             if let Ok(data_dir) = app.path().app_data_dir() {
                 logging::init(data_dir.join("logs"));
             }
