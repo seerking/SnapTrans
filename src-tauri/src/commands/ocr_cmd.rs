@@ -157,7 +157,7 @@ pub async fn run_ocr_on_capture(
                 });
 
                 let _ = app.emit(
-                    "snaptrans:ocr-extracted",
+                    "yida:ocr-extracted",
                     serde_json::json!({
                         "text": text_to_copy,
                         "copied": copied,
@@ -177,15 +177,15 @@ pub async fn run_ocr_on_capture(
     match ocr_res {
         Ok(text) => {
             if text.trim().is_empty() {
-                let _ = app.emit("snaptrans:error", "未在选区识别到文字".to_string());
+                let _ = app.emit("yida:error", "未在选区识别到文字".to_string());
             } else {
-                let _ = app.emit("snaptrans:incoming-text", text.clone());
+                let _ = app.emit("yida:incoming-text", text.clone());
             }
             Ok(text)
         }
         Err(err) => {
             logging::warn("ocr.failed", &[("engine", "capture_ocr")]);
-            let _ = app.emit("snaptrans:error", err.clone());
+            let _ = app.emit("yida:error", err.clone());
             Err(err)
         }
     }

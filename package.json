@@ -1,8 +1,8 @@
 {
-  "name": "snaptrans",
+  "name": "yida",
   "private": true,
   "version": "0.8.3",
-  "description": "SnapTrans (秒译) - Lightweight Windows screenshot OCR & LLM desktop translator",
+  "description": "Yida (译达) - Lightweight Windows screenshot OCR & LLM desktop translator",
   "type": "module",
   "scripts": {
     "dev": "vite",

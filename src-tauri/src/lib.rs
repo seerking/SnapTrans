@@ -116,7 +116,7 @@ fn spawn_clipboard_watcher(app: tauri::AppHandle) {
                     let _ = app.run_on_main_thread(move || {
                         commands::show_main_window(&app_show);
                     });
-                    let _ = app.emit("snaptrans:incoming-text", payload);
+                    let _ = app.emit("yida:incoming-text", payload);
                 }
             }
         }
@@ -162,6 +162,9 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            // Rename migration (SnapTrans -> Yida) must run before
+            // logging/config touch the new identifier's directory.
+            config::migrate_legacy_app_data(app.handle());
             if let Ok(data_dir) = app.path().app_data_dir() {
                 logging::init(data_dir.join("logs"));
             }
@@ -320,7 +323,7 @@ pub fn run() {
             commands::ocr_image_base64,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building SnapTrans");
+        .expect("error while building Yida");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {

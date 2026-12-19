@@ -58,7 +58,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let settings_item = MenuItem::with_id(app, "settings", "打开设置", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出 SnapTrans", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 Yida", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -75,7 +75,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle_sel_for_cb = Arc::clone(&toggle_sel_item);
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("SnapTrans · 秒译")
+        .tooltip("Yida · 译达")
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "show" => toggle_main_window(app),
             "screenshot" => {
@@ -132,7 +132,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "settings" => {
                 show_main_window(app);
-                let _ = app.emit_to("main", "snaptrans:open-settings", ());
+                let _ = app.emit_to("main", "yida:open-settings", ());
             }
             "quit" => app.exit(0),
             _ => {}

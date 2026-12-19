@@ -267,7 +267,7 @@ export const DEFAULT_CONFIG: AppConfig = {
       apiKey: "",
       model: "gpt-4o-mini",
       systemPrompt:
-        "You are SnapTrans, a precise and natural translator. Translate the user's text directly into the target language without extra explanation.",
+        "You are Yida, a precise and natural translator. Translate the user's text directly into the target language without extra explanation.",
     },
     {
       id: "ollama-local",

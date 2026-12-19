@@ -10,7 +10,7 @@
 //!   additional authenticated data, so tampering with any of it fails
 //!   authentication just like tampering with the ciphertext.
 //! * Wire format: a JSON envelope, stored as
-//!   `snaptrans-config.json.enc` in the user's private GitHub repo:
+//!   `yida-config.json.enc` in the user's private GitHub repo:
 //!
 //! ```json
 //! {
@@ -82,7 +82,7 @@ impl std::fmt::Display for SyncCryptoError {
         match self {
             SyncCryptoError::EmptyPassword => write!(f, "加密密码不能为空"),
             SyncCryptoError::UnsupportedVersion(v) => {
-                write!(f, "同步文件格式版本 {v} 不受支持，请升级 SnapTrans 后重试")
+                write!(f, "同步文件格式版本 {v} 不受支持，请升级 Yida 后重试")
             }
             SyncCryptoError::InvalidFormat(msg) => write!(f, "同步文件格式不正确：{msg}"),
             SyncCryptoError::WrongPasswordOrTampered => {
@@ -113,8 +113,15 @@ struct Envelope {
     ciphertext: String,
 }
 
+/// AAD prefix for new envelopes (post-rename). Envelopes written by
+/// SnapTrans (pre-rename) used the legacy prefix; decryption accepts
+/// both so existing sync files keep working after the rename.
+const AAD_PREFIX: &str = "yida-config-sync";
+const LEGACY_AAD_PREFIX: &str = "snaptrans-config-sync";
+
 /// Canonical header string bound into AES-GCM as associated data.
 fn associated_data(
+    prefix: &str,
     version: u32,
     kdf: &KdfParams,
     cipher: &str,
@@ -122,7 +129,7 @@ fn associated_data(
     nonce: &[u8],
 ) -> Vec<u8> {
     format!(
-        "snaptrans-config-sync:v{version}:{}:{}:{}:{}:{cipher}:{}:{}",
+        "{prefix}:v{version}:{}:{}:{}:{}:{cipher}:{}:{}",
         kdf.algorithm,
         kdf.m_cost_kib,
         kdf.t_cost,
@@ -188,7 +195,7 @@ fn encrypt_with_params(
         p_cost,
     };
     let cipher_name = "aes-256-gcm";
-    let aad = associated_data(ENVELOPE_VERSION, &kdf, cipher_name, &salt, &nonce);
+    let aad = associated_data(AAD_PREFIX, ENVELOPE_VERSION, &kdf, cipher_name, &salt, &nonce);
 
     let key = derive_key(password, &salt, m_cost_kib, t_cost, p_cost)?;
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
@@ -271,28 +278,35 @@ pub fn decrypt_config(envelope_json: &str, password: &str) -> Result<Vec<u8>, Sy
         return Err(SyncCryptoError::InvalidFormat("ciphertext 长度异常".into()));
     }
 
-    let aad = associated_data(
-        envelope.version,
-        &envelope.kdf,
-        &envelope.cipher,
-        &salt,
-        &nonce,
-    );
     let key = derive_key(password, &salt, m, t, p)?;
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
     let nonce_array: [u8; NONCE_LEN] = nonce
         .as_slice()
         .try_into()
         .map_err(|_| SyncCryptoError::InvalidFormat("nonce 长度不正确".into()))?;
-    cipher
-        .decrypt(
+    // New envelopes bind the Yida AAD prefix; pre-rename SnapTrans
+    // envelopes bind the legacy prefix. Try current first, then
+    // legacy — a wrong password fails both, indistinguishable.
+    for prefix in [AAD_PREFIX, LEGACY_AAD_PREFIX] {
+        let aad = associated_data(
+            prefix,
+            envelope.version,
+            &envelope.kdf,
+            &envelope.cipher,
+            &salt,
+            &nonce,
+        );
+        if let Ok(plaintext) = cipher.decrypt(
             &nonce_array.into(),
             Payload {
                 msg: &ciphertext,
                 aad: &aad,
             },
-        )
-        .map_err(|_| SyncCryptoError::WrongPasswordOrTampered)
+        ) {
+            return Ok(plaintext);
+        }
+    }
+    Err(SyncCryptoError::WrongPasswordOrTampered)
 }
 
 #[cfg(test)]
@@ -438,5 +452,56 @@ mod tests {
         assert_eq!(SALT_LEN, 16);
         assert_eq!(NONCE_LEN, 12);
         assert_eq!(KEY_LEN, 32);
+    }
+
+    #[test]
+    fn legacy_snaptrans_envelope_still_decrypts() {
+        // Envelope exactly as pre-rename SnapTrans wrote it: legacy
+        // AAD prefix. Must keep decrypting after the rename.
+        let password = "correct horse battery staple";
+        let salt = [7u8; SALT_LEN];
+        let nonce = [9u8; NONCE_LEN];
+        let kdf = KdfParams {
+            algorithm: "argon2id".into(),
+            m_cost_kib: MIN_M_COST_KIB,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let aad = associated_data(
+            LEGACY_AAD_PREFIX,
+            ENVELOPE_VERSION,
+            &kdf,
+            "aes-256-gcm",
+            &salt,
+            &nonce,
+        );
+        let key = derive_key(password, &salt, MIN_M_COST_KIB, 1, 1).unwrap();
+        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
+        let ciphertext = cipher
+            .encrypt(
+                &nonce.into(),
+                Payload {
+                    msg: b"legacy-config".as_slice(),
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let envelope = serde_json::to_string(&Envelope {
+            version: ENVELOPE_VERSION,
+            kdf,
+            cipher: "aes-256-gcm".into(),
+            salt: BASE64.encode(salt),
+            nonce: BASE64.encode(nonce),
+            ciphertext: BASE64.encode(ciphertext),
+        })
+        .unwrap();
+        assert_eq!(
+            decrypt_config(&envelope, password).unwrap(),
+            b"legacy-config"
+        );
+        assert_eq!(
+            decrypt_config(&envelope, "wrong-password"),
+            Err(SyncCryptoError::WrongPasswordOrTampered)
+        );
     }
 }

@@ -70,7 +70,7 @@ pub fn dispatch_native_overlay_action(
                     let _ = app.run_on_main_thread(move || {
                         show_main_window(&app_show);
                     });
-                    let _ = app.emit("snaptrans:error", err);
+                    let _ = app.emit("yida:error", err);
                 }
             }
             OverlayAction::SaveImage => {
@@ -79,7 +79,7 @@ pub fn dispatch_native_overlay_action(
                     .picture_dir()
                     .or_else(|_| app.path().desktop_dir())
                     .or_else(|_| app.path().document_dir())
-                    .map(|p| p.join("SnapTrans"));
+                    .map(|p| p.join("Yida"));
 
                 let res = match save_dir {
                     Ok(dir) => tokio::task::spawn_blocking(move || {
@@ -97,7 +97,7 @@ pub fn dispatch_native_overlay_action(
                     let _ = app.run_on_main_thread(move || {
                         show_main_window(&app_show);
                     });
-                    let _ = app.emit("snaptrans:error", err);
+                    let _ = app.emit("yida:error", err);
                 }
             }
         }
@@ -200,7 +200,7 @@ pub async fn open_screenshot_overlay(app: AppHandle) -> Result<(), String> {
         let _ = app.run_on_main_thread(move || {
             show_main_window(&app_show);
         });
-        let _ = app.emit("snaptrans:error", err.clone());
+        let _ = app.emit("yida:error", err.clone());
         return Err(err);
     }
     Ok(())

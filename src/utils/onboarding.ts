@@ -1,12 +1,16 @@
 import { DEFAULT_CONFIG, type AppConfig } from "../types/translator";
 
-export const ONBOARDING_STORAGE_KEY = "snaptrans_onboarding_v1";
+export const ONBOARDING_STORAGE_KEY = "yida_onboarding_v1";
+const LEGACY_ONBOARDING_STORAGE_KEY = "snaptrans_onboarding_v1";
 
 export type EngineChoice = "offline" | "cloud" | "shortcut_only";
 
 export function isOnboardingCompleted(): boolean {
   try {
-    return localStorage.getItem(ONBOARDING_STORAGE_KEY) === "done";
+    return (
+      localStorage.getItem(ONBOARDING_STORAGE_KEY) === "done" ||
+      localStorage.getItem(LEGACY_ONBOARDING_STORAGE_KEY) === "done"
+    );
   } catch {
     return false;
   }

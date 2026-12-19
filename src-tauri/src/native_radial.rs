@@ -81,7 +81,7 @@ mod win_impl {
     static CURRENT_SIZE: AtomicU32 = AtomicU32::new(220);
 
     fn class_name_wide() -> Vec<u16> {
-        "SnapTransNativeRadial\0".encode_utf16().collect()
+        "YidaNativeRadial\0".encode_utf16().collect()
     }
 
     fn is_dark_theme(app: &AppHandle) -> bool {
@@ -315,7 +315,7 @@ mod win_impl {
             }
         }
 
-        // 2. Composite SnapTrans icon in center hub
+        // 2. Composite Yida icon in center hub
         if let Some(icon) = app.default_window_icon() {
             let iw = icon.width() as usize;
             let ih = icon.height() as usize;

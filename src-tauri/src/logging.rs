@@ -11,8 +11,8 @@
 //! * Logs stay on the user's machine under `<app_data_dir>/logs/`.
 //!   Nothing is uploaded; the only way out is the user explicitly
 //!   exporting a diagnostics report from Settings.
-//! * Rotation: `snaptrans.log` rolls at 1 MiB into `snaptrans.log.1`
-//!   … `snaptrans.log.4` (5 files total); rotated files older than
+//! * Rotation: `yida.log` rolls at 1 MiB into `yida.log.1`
+//!   … `yida.log.4` (5 files total); rotated files older than
 //!   7 days are pruned on startup/rotation.
 //!
 //! Timestamps are UTC (`…Z`) so no timezone database is needed.
@@ -29,7 +29,7 @@ pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Current file plus rotated `.1` … `.(KEEP_FILES - 1)`.
 pub const KEEP_FILES: usize = 5;
 pub const MAX_ROTATED_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const LOG_FILE_NAME: &str = "snaptrans.log";
+const LOG_FILE_NAME: &str = "yida.log";
 const MAX_FIELD_CHARS: usize = 200;
 const REDACTED: &str = "[redacted]";
 
@@ -82,7 +82,7 @@ fn rotated_path(dir: &Path, index: usize) -> PathBuf {
     dir.join(format!("{LOG_FILE_NAME}.{index}"))
 }
 
-/// Shifts `snaptrans.log` → `.1` → `.2` …, dropping the oldest.
+/// Shifts `yida.log` → `.1` → `.2` …, dropping the oldest.
 fn rotate_files(dir: &Path, keep: usize) {
     if keep < 2 {
         let _ = fs::remove_file(dir.join(LOG_FILE_NAME));
@@ -158,7 +158,7 @@ pub fn default_log_dir() -> Option<PathBuf> {
     {
         std::env::var_os("APPDATA").map(|appdata| {
             PathBuf::from(appdata)
-                .join("com.seerking.snaptrans")
+                .join("com.seerking.yida")
                 .join("logs")
         })
     }
@@ -648,7 +648,7 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "snaptrans-logging-test-{}-{}-{}",
+            "yida-logging-test-{}-{}-{}",
             std::process::id(),
             tag,
             COUNTER.fetch_add(1, Ordering::SeqCst)

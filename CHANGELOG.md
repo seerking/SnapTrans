@@ -1,5 +1,12 @@
 # 更新日志
 
+## 未发布
+
+- **全面更名：SnapTrans · 秒译 → Yida · 译达**（仓库、软件名、安装包名、
+  identifier `com.seerking.yida`）。旧版配置目录（含 DPAPI 加密的 API Key、
+  已下载模型与日志）首次启动自动迁移；已有同步仓库 `snaptrans-config`
+  与同步文件 `snaptrans-config.json.enc` 继续兼容使用；旧开机自启项自动清理。
+
 ## v0.8.3（2026-12-19）
 
 - 修复配置同步 GitHub Device Flow 登录轮询在取消或关闭设置页后未终止的竞态/泄漏问题。

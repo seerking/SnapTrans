@@ -1,16 +1,20 @@
 <p align="center">
-  <img src="assets/icon.png" width="112" height="112" alt="SnapTrans Logo" />
+  <img src="assets/icon.png" width="112" height="112" alt="Yida Logo" />
 </p>
 
-<h1 align="center">SnapTrans · 秒译</h1>
+<h1 align="center">Yida · 译达</h1>
+
+<p align="center">
+  原 SnapTrans · 秒译，现更名为 Yida · 译达。旧版配置、模型与同步仓库会自动迁移/兼容，无需重新设置。
+</p>
 
 <p align="center">
   轻量级 Windows 桌面端即时翻译工具 —— 高精度离线 OCR · 免费混元离线模型 · 鼠标划词迷你工具条 · 一键回填 · 自定义大模型
 </p>
 
 <p align="center">
-  <a href="https://github.com/seerking/SnapTrans/releases/latest">
-    <img src="https://img.shields.io/github/v/release/seerking/SnapTrans?style=flat-square&color=0ea5e9" alt="Latest Release" />
+  <a href="https://github.com/seerking/Yida/releases/latest">
+    <img src="https://img.shields.io/github/v/release/seerking/Yida?style=flat-square&color=0ea5e9" alt="Latest Release" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows" />
   <img src="https://img.shields.io/badge/Framework-Tauri%202-24C8DB?style=flat-square" alt="Tauri 2" />
@@ -22,9 +26,9 @@
 
 ## 快速下载
 
-前往 [GitHub Releases](https://github.com/seerking/SnapTrans/releases/latest) 下载最新 Windows 安装包（`.exe` / `.msi`，约 3~5 MB 轻量主程序，离线模型与高精度 OCR 按需一键拉取）：
+前往 [GitHub Releases](https://github.com/seerking/Yida/releases/latest) 下载最新 Windows 安装包（`.exe` / `.msi`，约 3~5 MB 轻量主程序，离线模型与高精度 OCR 按需一键拉取）：
 
-- **首次安装**：直接运行 `SnapTrans_x.x.x_x64-setup.exe` 即可。
+- **首次安装**：直接运行 `Yida_x.x.x_x64-setup.exe` 即可。
 - **在线更新**：应用内「设置 → 离线与更新 → 检查更新」支持一键下载并自动安装（含国内代理加速回退）。
 
 ---
@@ -69,13 +73,14 @@ GitHub **私有**仓库；另一台电脑填同样的 Token 和密码即可一�
 
 **首次设置（在已有配置的电脑上）：**
 
-1. 打开 SnapTrans「设置 → 云端 API → 配置同步」，点「用 GitHub 登录」，
+1. 打开 Yida「设置 → 云端 API → 配置同步」，点「用 GitHub 登录」，
    在自动打开的浏览器页面输入软件显示的验证码并授权。软件会自动使用
-   （不存在则创建）你的私有仓库 `你的用户名/snaptrans-config`。
+   （不存在则创建）你的私有仓库 `你的用户名/yida-config`（改名前已建的
+   `snaptrans-config` 私有仓库会继续沿用，不会新建第二个）。
 2. 设置一个至少 8 位的**加密密码**（请牢记，忘记将无法恢复远端配置），
    点「上传到 GitHub」。
 
-**在另一台电脑上恢复：** 安装 SnapTrans 后打开同一设置区，同样点
+**在另一台电脑上恢复：** 安装 Yida 后打开同一设置区，同样点
 「用 GitHub 登录」授权，输入同一加密密码，点「下载到本机」，API Key 等
 配置即恢复可用。可选开启「记住加密密码 + 启动时自动下载」，之后每次
 启动自动拉取最新配置（密码经 DPAPI 存在本机，能登录你 Windows 账户的

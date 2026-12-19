@@ -170,7 +170,7 @@ mod win_impl {
     }
 
     fn class_name_wide() -> Vec<u16> {
-        "SnapTransNativeOverlay\0".encode_utf16().collect()
+        "YidaNativeOverlay\0".encode_utf16().collect()
     }
 
     fn rgb(r: u8, g: u8, b: u8) -> COLORREF {

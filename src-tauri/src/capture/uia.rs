@@ -52,7 +52,7 @@ mod imp {
         WORKER.get_or_init(|| {
             let (tx, rx): (Sender<Req>, Receiver<Req>) = channel();
             let _ = std::thread::Builder::new()
-                .name("snaptrans-uia".into())
+                .name("yida-uia".into())
                 .spawn(move || {
                     let auto: Option<IUIAutomation> = unsafe {
                         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

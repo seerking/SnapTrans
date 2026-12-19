@@ -363,7 +363,7 @@ async fn translate_collect_inner(
                 )));
             }
             let base_system_prompt = provider.system_prompt.clone().unwrap_or_else(|| {
-                "You are SnapTrans, a precise and natural translator. Output only the translated text."
+                "You are Yida, a precise and natural translator. Output only the translated text."
                     .into()
             });
             let system_prompt = format!(

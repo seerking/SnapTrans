@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
@@ -308,7 +308,7 @@ impl Default for AppConfig {
                     has_api_key: false,
                     model: "gpt-4o-mini".into(),
                     system_prompt: Some(
-                        "You are SnapTrans, a precise and natural translator. Translate the user's text directly into the target language without extra explanation.".into(),
+                        "You are Yida, a precise and natural translator. Translate the user's text directly into the target language without extra explanation.".into(),
                     ),
                 },
                 ProviderConfig {
@@ -502,6 +502,113 @@ fn encrypt_preserving(
     Ok(())
 }
 
+/// Pre-rename bundle identifier; its app-data directory holds the
+/// existing config (DPAPI ciphertexts included — same machine and
+/// user, so they still decrypt), downloaded models and logs.
+const LEGACY_IDENTIFIER: &str = "com.seerking.snaptrans";
+
+/// One-time rename migration: when the new identifier's directory
+/// has no config yet but the legacy SnapTrans directory does, move
+/// everything across (per-entry rename, same volume; entries that
+/// already exist in the new directory are left untouched). Runs
+/// before config load so an upgraded install keeps its settings,
+/// API keys and offline models instead of starting fresh.
+/// Best-effort: failures only mean the old data stays in place.
+pub fn migrate_legacy_app_data(app: &AppHandle) {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for dir in [
+        app.path().app_data_dir().ok(),
+        app.path().app_config_dir().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if seen.contains(&dir) {
+            continue;
+        }
+        seen.push(dir.clone());
+        let moved = migrate_legacy_dir(&dir);
+        if moved > 0 {
+            logging::info(
+                "app.legacy_data_migrated",
+                &[("entries", &moved.to_string())],
+            );
+        }
+    }
+}
+
+fn migrate_legacy_dir(new_dir: &Path) -> usize {
+    if new_dir.join("config.json").exists() {
+        return 0;
+    }
+    let Some(parent) = new_dir.parent() else {
+        return 0;
+    };
+    let legacy_dir = parent.join(LEGACY_IDENTIFIER);
+    if legacy_dir == new_dir || !legacy_dir.join("config.json").exists() {
+        return 0;
+    }
+    move_missing_entries(&legacy_dir, new_dir)
+}
+
+/// Moves every entry of `src` that does not yet exist in `dst`
+/// (recursing into directories present on both sides). Returns the
+/// number of top-level entries moved or merged.
+fn move_missing_entries(src: &Path, dst: &Path) -> usize {
+    if fs::create_dir_all(dst).is_err() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return 0;
+    };
+    let mut moved = 0;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if to.exists() {
+            if is_dir && to.is_dir() {
+                move_missing_entries(&from, &to);
+                moved += 1;
+            }
+            continue;
+        }
+        // Same-volume rename is instant even for the ~1 GB model;
+        // fall back to copy if the rename is refused (locked file).
+        let ok = fs::rename(&from, &to).is_ok()
+            || if is_dir {
+                copy_dir_recursive(&from, &to)
+            } else {
+                fs::copy(&from, &to).is_ok()
+            };
+        if ok {
+            moved += 1;
+        }
+    }
+    moved
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> bool {
+    if fs::create_dir_all(dst).is_err() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return false;
+    };
+    let mut all_ok = true;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ok = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            copy_dir_recursive(&from, &to)
+        } else {
+            fs::copy(&from, &to).is_ok()
+        };
+        all_ok &= ok;
+    }
+    all_ok
+}
+
 fn config_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -616,7 +723,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.ocr_remote_key = "ocr-secret".into();
         cfg.providers[1].api_key = "sk-test-123".into();
-        cfg.sync_repo = "someone/snaptrans-config".into();
+        cfg.sync_repo = "someone/yida-config".into();
         cfg.sync_token = "github_pat_secret-token".into();
         cfg.sync_remember_password = true;
         cfg.sync_password = "sync-encryption-password".into();
@@ -635,7 +742,7 @@ mod tests {
         assert!(out.has_sync_token);
         assert!(out.sync_password.is_empty());
         assert!(out.has_sync_password);
-        assert_eq!(out.sync_repo, "someone/snaptrans-config");
+        assert_eq!(out.sync_repo, "someone/yida-config");
         // Providers without a key report has_api_key = false.
         assert!(!out.providers[0].has_api_key);
     }
@@ -665,7 +772,7 @@ mod tests {
         assert!(summary.contains("has_sync_token: true"), "{summary}");
         assert!(summary.contains("has_sync_password: true"), "{summary}");
         assert!(
-            summary.contains("sync_repo: someone/snaptrans-config"),
+            summary.contains("sync_repo: someone/yida-config"),
             "{summary}"
         );
         assert!(summary.contains("model: gpt-4o-mini"), "{summary}");
@@ -816,5 +923,57 @@ mod tests {
                 QuickAction::Summarize
             ]
         );
+    }
+
+    #[test]
+    fn legacy_dir_migration_moves_config_and_models() {
+        let base = std::env::temp_dir().join(format!(
+            "yida-migrate-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let legacy = base.join(LEGACY_IDENTIFIER);
+        let new_dir = base.join("com.seerking.yida");
+        fs::create_dir_all(legacy.join("models")).unwrap();
+        fs::create_dir_all(legacy.join("logs")).unwrap();
+        fs::create_dir_all(new_dir.join("logs")).unwrap();
+        fs::write(legacy.join("config.json"), "{\"legacy\":true}").unwrap();
+        fs::write(legacy.join("models/model.gguf"), "weights").unwrap();
+        fs::write(legacy.join("logs/yida.log"), "old").unwrap();
+        fs::write(new_dir.join("logs/yida.log"), "new").unwrap();
+
+        assert!(migrate_legacy_dir(&new_dir) >= 2);
+        assert_eq!(
+            fs::read_to_string(new_dir.join("config.json")).unwrap(),
+            "{\"legacy\":true}"
+        );
+        assert!(new_dir.join("models/model.gguf").exists());
+        // Existing new-dir files win over legacy ones.
+        assert_eq!(
+            fs::read_to_string(new_dir.join("logs/yida.log")).unwrap(),
+            "new"
+        );
+        // Second run is a no-op once the new config exists.
+        assert_eq!(migrate_legacy_dir(&new_dir), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_dir_migration_skips_without_legacy_config() {
+        let base = std::env::temp_dir().join(format!(
+            "yida-migrate-none-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let new_dir = base.join("com.seerking.yida");
+        fs::create_dir_all(&new_dir).unwrap();
+        assert_eq!(migrate_legacy_dir(&new_dir), 0);
+        let _ = fs::remove_dir_all(&base);
     }
 }
